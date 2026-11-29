@@ -1,0 +1,1031 @@
+using System;
+using System.Globalization;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Collections.Generic;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Effects;
+using System.Windows.Threading;
+
+namespace LocalMediaBrowser
+{
+    /// <summary>
+    /// Toàn bộ hệ thống chuyển động kiểu Apple HIG: spring, matched geometry, fluid morphing,
+    /// material/depth, micro-interaction (bounce / pulse / replace / draw-on) và cử chỉ ngắt được.
+    /// </summary>
+    public partial class MainWindow
+    {
+        private enum DynamicIslandMode { Hidden, MediaReady, Downloading, Toast }
+
+        private readonly AppleMotionEngine _motion = new();
+
+        // ───────── ánh sáng phản chiếu / giới thiệu ─────────
+        private SpringScalar _pointerX = null!;
+        private SpringScalar _pointerY = null!;
+        private SpringScalar _intro = null!;
+
+        // ───────── matched geometry ─────────
+        private SpringScalar _tabPillX = null!;
+        private SpringScalar _tabPillWidth = null!;
+        private bool _hasInitialTabPill;
+        private SpringScalar _vPillY = null!;
+        private SpringScalar _vPillHeight = null!;
+        private bool _hasInitialVPill;
+        private readonly HashSet<BrowserTabItem> _removingTabs = new();
+
+        // ───────── micro-interaction ─────────
+        private SpringScalar _omniboxFocus = null!;
+        private SpringScalar _backNudgeX = null!;
+        private SpringScalar _forwardNudgeX = null!;
+        private SpringScalar _reloadAngle = null!;
+        private SpringScalar _bookmarkScale = null!;
+        private SpringScalar _bookmarkDraw = null!;
+        private SpringScalar _shieldScale = null!;
+        private SpringScalar _shieldPulse = null!;
+        private SpringScalar _pausePlayScale = null!;
+        private SpringScalar _pausePlayAngle = null!;
+        private SpringScalar _mediaCountY = null!;
+        private SpringScalar _mediaCountO = null!;
+        private SpringScalar _shieldCountY = null!;
+        private SpringScalar _shieldCountO = null!;
+
+        // ───────── Dynamic Island ─────────
+        private SpringScalar _islandWidth = null!;
+        private SpringScalar _islandScale = null!;
+        private SpringScalar _islandTouch = null!;
+        private SpringScalar _islandOpacity = null!;
+        private SpringScalar _islandProgress = null!;
+        private SpringScalar _islandArrowY = null!;
+        private IslandPanel _panelMedia = null!;
+        private IslandPanel _panelDownload = null!;
+        private IslandPanel _panelToast = null!;
+        private DynamicIslandMode _islandMode = DynamicIslandMode.Hidden;
+        private CancellationTokenSource? _toastCts;
+        private int _lastMediaCount;
+
+        // ───────── thanh thẻ dọc (cử chỉ) ─────────
+        private const double SidebarFullWidth = 232.0;
+        private SpringScalar _sidebarWidth = null!;
+        private SpringScalar _sidebarParallaxX = null!;
+        private readonly VelocityTracker _sidebarVelocity = new();
+        private bool _isSidebarOpen;
+        private bool _isDraggingSidebar;
+        private bool _dragMoved;
+        private double _dragStartX;
+        private double _dragStartWidth;
+
+        // ───────── split view ─────────
+        private SpringScalar _splitFraction = null!;
+        private bool _splitOpen;
+
+        // ───────── popup kính ─────────
+        private GlassSheet _tabSearchSheet = null!;
+        private GlassSheet _mediaSheet = null!;
+        private GlassSheet _menuSheet = null!;
+
+        // ───────── biểu tượng ─────────
+        private static SolidColorBrush FrozenBrush(Color c) { var b = new SolidColorBrush(c); b.Freeze(); return b; }
+        private static Geometry FrozenGeometry(string data) { var g = Geometry.Parse(data); g.Freeze(); return g; }
+
+        private static readonly Color BookmarkedColor = Color.FromRgb(0x38, 0xBD, 0xF8);
+        private static readonly SolidColorBrush BookmarkedBrush = FrozenBrush(BookmarkedColor);
+        private static readonly SolidColorBrush MutedIconBrush = FrozenBrush(Color.FromRgb(0x94, 0xA3, 0xB8));
+        private static readonly Geometry PauseIconGeometry = FrozenGeometry("M 4.5,3 V 11 M 9.5,3 V 11");
+        private static readonly Geometry PlayIconGeometry = FrozenGeometry("M 4.5,2.8 L 11,7 L 4.5,11.2 Z");
+
+        private static readonly Point[] StarPoints =
+        {
+            new(7.5, 1.6), new(9.3, 5.2), new(13.3, 5.8), new(10.4, 8.6), new(11.1, 12.6),
+            new(7.5, 10.7), new(3.9, 12.6), new(4.6, 8.6), new(1.7, 5.8), new(5.7, 5.2)
+        };
+
+        private readonly SolidColorBrush _starFill = new(BookmarkedColor) { Opacity = 0 };
+        private DoubleCollection? _starDash;
+
+        // ════════════════════════ KHỞI TẠO ════════════════════════
+
+        private void InitializeMotionSystem()
+        {
+            InitializeChromeSprings();
+            InitializeIconSprings();
+            InitializeIslandSprings();
+            InitializeSidebarSprings();
+            InitializeSheets();
+            AttachTactileSprings();
+
+            // Trạng thái đầu của phần giới thiệu: chrome trượt xuống + hiện dần khi cửa sổ mở.
+            ChromeIntroTranslate.Y = -16;
+            TopGlassChrome.Opacity = 0;
+
+            HorizontalTabsControl.ItemContainerGenerator.StatusChanged += (_, _) => ScheduleActiveTabGeometryUpdate();
+            VerticalTabsControl.ItemContainerGenerator.StatusChanged += (_, _) => ScheduleActiveTabGeometryUpdate();
+        }
+
+        private void InitializeChromeSprings()
+        {
+            // Điểm sáng phản chiếu theo con trỏ (quán tính êm)
+            _pointerX = _motion.CreateSpring(0.5, SpringParameters.Gentle, _ => UpdateSpecular());
+            _pointerY = _motion.CreateSpring(0.5, SpringParameters.Gentle, _ => UpdateSpecular());
+            TopGlassChrome.MouseLeave += (_, _) =>
+            {
+                _pointerX.SetTarget(0.5, SpringParameters.Gentle);
+                _pointerY.SetTarget(0.5, SpringParameters.Gentle);
+            };
+
+            _intro = _motion.CreateSpring(0, SpringParameters.Gentle, p =>
+            {
+                ChromeIntroTranslate.Y = -16.0 * (1.0 - p);
+                TopGlassChrome.Opacity = Math.Clamp(p * 1.6, 0, 1);
+            }, precision: 0.002);
+
+            // Viên thuốc thẻ ngang: trượt + giãn theo vận tốc (squash & stretch như chất lỏng)
+            _tabPillX = _motion.CreateSpring(0, SpringParameters.Smooth, _ => ApplyHorizontalPill(), precision: 0.05);
+            _tabPillWidth = _motion.CreateSpring(0, SpringParameters.Smooth, _ => ApplyHorizontalPill(), precision: 0.05);
+
+            // Viên thuốc thẻ dọc
+            _vPillY = _motion.CreateSpring(0, SpringParameters.Smooth, _ => ApplyVerticalPill(), precision: 0.05);
+            _vPillHeight = _motion.CreateSpring(0, SpringParameters.Smooth, _ => ApplyVerticalPill(), precision: 0.05);
+
+            // Omnibox nở ra + quầng sáng khi focus
+            _omniboxFocus = _motion.CreateSpring(0, SpringParameters.Smooth, v =>
+            {
+                OmniboxScale.ScaleX = 1.0 + 0.012 * v;
+                OmniboxScale.ScaleY = 1.0 + 0.028 * v;
+                OmniboxFocusRing.Opacity = Math.Clamp(v, 0, 1);
+            });
+
+            TxtUrl.GotFocus += (_, _) =>
+            {
+                _omniboxFocus.SetTarget(1.0, SpringParameters.Smooth);
+                Dispatcher.BeginInvoke(() => TxtUrl.SelectAll(), DispatcherPriority.Input);
+            };
+            TxtUrl.LostFocus += (_, _) => _omniboxFocus.SetTarget(0.0, SpringParameters.Smooth);
+        }
+
+        private void UpdateSpecular()
+        {
+            var p = new Point(_pointerX.Current, _pointerY.Current);
+            PointerSpecularBrush.Center = p;
+            PointerSpecularBrush.GradientOrigin = p;
+        }
+
+        private void InitializeIconSprings()
+        {
+            _backNudgeX = _motion.CreateSpring(0, SpringParameters.Playful, x => IconBackTranslate.X = x, precision: 0.02);
+            _forwardNudgeX = _motion.CreateSpring(0, SpringParameters.Playful, x => IconForwardTranslate.X = x, precision: 0.02);
+            _reloadAngle = _motion.CreateSpring(0, SpringParameters.Smooth, a => IconReloadRotate.Angle = a, precision: 0.1);
+
+            _bookmarkScale = _motion.CreateSpring(1.0, SpringParameters.Playful, s =>
+            {
+                BookmarkStarScale.ScaleX = s;
+                BookmarkStarScale.ScaleY = s;
+            });
+
+            // SF Symbols "Draw On": vẽ nét viền ngôi sao rồi tô màu dần
+            double perimeter = 0;
+            for (int i = 0; i < StarPoints.Length; i++)
+                perimeter += (StarPoints[(i + 1) % StarPoints.Length] - StarPoints[i]).Length;
+            double dashLen = perimeter / BookmarkStarPath.StrokeThickness;
+            _starDash = new DoubleCollection { dashLen, dashLen + 2 };
+
+            _bookmarkDraw = _motion.CreateSpring(1.0, SpringParameters.Smooth, p =>
+            {
+                double c = Math.Clamp(p, 0, 1);
+                if (c >= 0.999)
+                {
+                    BookmarkStarPath.StrokeDashArray = null;
+                    BookmarkStarPath.StrokeDashOffset = 0;
+                }
+                else
+                {
+                    BookmarkStarPath.StrokeDashArray = _starDash;
+                    BookmarkStarPath.StrokeDashOffset = dashLen * (1.0 - c);
+                }
+                _starFill.Opacity = Math.Clamp((c - 0.55) * 2.2, 0, 1);
+            }, precision: 0.002);
+
+            _shieldScale = _motion.CreateSpring(1.0, SpringParameters.Playful, s =>
+            {
+                ShieldScale.ScaleX = s;
+                ShieldScale.ScaleY = s;
+            });
+
+            // SF Symbols "Pulse": vòng sáng lan ra rồi tắt
+            _shieldPulse = _motion.CreateSpring(0, SpringParameters.Smooth, p =>
+            {
+                double c = Math.Clamp(p, 0, 1);
+                ShieldPulseScale.ScaleX = 1.0 + c * 0.85;
+                ShieldPulseScale.ScaleY = 1.0 + c * 0.85;
+                ShieldPulseRing.Opacity = c > 0.01 ? (1.0 - c) * 0.75 : 0;
+            });
+
+            // SF Symbols "Replace": đổi hình Tạm dừng ↔ Tiếp tục bằng xoay + phóng
+            _pausePlayScale = _motion.CreateSpring(1.0, SpringParameters.Playful, s =>
+            {
+                PauseResumeScale.ScaleX = s;
+                PauseResumeScale.ScaleY = s;
+            });
+            _pausePlayAngle = _motion.CreateSpring(0, SpringParameters.Smooth, a => PauseResumeRotate.Angle = a, precision: 0.05);
+
+            // Số đếm "lăn" khi đổi giá trị
+            _mediaCountY = _motion.CreateSpring(0, SpringParameters.Playful, y => MediaCountTranslate.Y = y, precision: 0.02);
+            _mediaCountO = _motion.CreateSpring(1, SpringParameters.Snappy, o => TxtMediaCount.Opacity = Math.Clamp(o, 0, 1));
+            _shieldCountY = _motion.CreateSpring(0, SpringParameters.Playful, y => ShieldCountTranslate.Y = y, precision: 0.02);
+            _shieldCountO = _motion.CreateSpring(1, SpringParameters.Snappy, o => TxtShieldCount.Opacity = Math.Clamp(o, 0, 1));
+        }
+
+        private void AttachTactileSprings()
+        {
+            _motion.AttachTactileSpring(BtnNewTab);
+            _motion.AttachTactileSpring(BtnTabSearch);
+            _motion.AttachTactileSpring(BtnBack);
+            _motion.AttachTactileSpring(BtnForward);
+            _motion.AttachTactileSpring(BtnReload);
+            _motion.AttachTactileSpring(BtnSplitView);
+            _motion.AttachTactileSpring(BtnMainMenu);
+            _motion.AttachTactileSpring(BtnPauseResume, 1.08, 0.86);
+            _motion.AttachTactileSpring(BtnIslandFolder, 1.08, 0.86);
+            _motion.AttachTactileSpring(BtnBookmark, 1.12, 0.84);
+            _motion.AttachTactileSpring(BtnSpeedreader, 1.10, 0.86);
+        }
+
+        private void PlayIntro() => _intro.SetTarget(1.0, SpringParameters.Gentle);
+
+        // ════════════════════════ MATCHED GEOMETRY ════════════════════════
+
+        private void ScheduleActiveTabGeometryUpdate()
+            => Dispatcher.BeginInvoke(UpdateActiveTabMatchedGeometry, DispatcherPriority.Loaded);
+
+        private void ApplyHorizontalPill()
+        {
+            if (_tabPillX == null || _tabPillWidth == null) return;
+
+            // Cạnh dẫn đầu "phóng" ra trước, cạnh sau bám theo: cảm giác chất lỏng.
+            double vx = _tabPillX.Velocity;
+            double stretch = Math.Min(26.0, Math.Abs(vx) * 0.014);
+
+            ActiveTabPill.Width = Math.Max(0, _tabPillWidth.Current + stretch);
+            ActiveTabPillTranslate.X = _tabPillX.Current - (vx < 0 ? stretch : 0.0);
+        }
+
+        private void ApplyVerticalPill()
+        {
+            if (_vPillY == null || _vPillHeight == null) return;
+
+            double vy = _vPillY.Velocity;
+            double stretch = Math.Min(18.0, Math.Abs(vy) * 0.010);
+
+            VerticalActivePill.Height = Math.Max(0, _vPillHeight.Current + stretch);
+            VerticalActivePillTranslate.Y = _vPillY.Current - (vy < 0 ? stretch : 0.0);
+        }
+
+        private void UpdateActiveTabMatchedGeometry()
+        {
+            var activeTab = _openTabs.FirstOrDefault(t => t.TabId == _currentTabId);
+            if (activeTab == null) return;
+
+            try
+            {
+                if (_isSidebarOpen) UpdateVerticalPill(activeTab);
+                else UpdateHorizontalPill(activeTab);
+            }
+            catch { }
+        }
+
+        private void UpdateHorizontalPill(BrowserTabItem tab)
+        {
+            if (HorizontalTabsControl.ItemContainerGenerator.ContainerFromItem(tab) is not FrameworkElement c ||
+                !c.IsLoaded || c.ActualWidth <= 0)
+                return;
+
+            Point rel = c.TranslatePoint(new Point(0, 0), HorizontalTabsHost);
+            double x = rel.X + 2.0;
+            double w = Math.Max(0, c.ActualWidth - 4.0);
+
+            if (!_hasInitialTabPill)
+            {
+                _hasInitialTabPill = true;
+                _tabPillX.Snap(x);
+                _tabPillWidth.Snap(w);
+            }
+            else
+            {
+                _tabPillX.SetTarget(x, SpringParameters.Smooth);
+                _tabPillWidth.SetTarget(w, SpringParameters.Smooth);
+            }
+        }
+
+        private void UpdateVerticalPill(BrowserTabItem tab)
+        {
+            if (VerticalTabsControl.ItemContainerGenerator.ContainerFromItem(tab) is not FrameworkElement c ||
+                !c.IsLoaded || c.ActualHeight <= 0)
+                return;
+
+            Point rel = c.TranslatePoint(new Point(0, 0), VerticalTabsHost);
+            double y = rel.Y + 2.0;
+            double h = Math.Max(0, c.ActualHeight - 4.0);
+
+            if (!_hasInitialVPill)
+            {
+                _hasInitialVPill = true;
+                _vPillY.Snap(y);
+                _vPillHeight.Snap(h);
+            }
+            else
+            {
+                _vPillY.SetTarget(y, SpringParameters.Smooth);
+                _vPillHeight.SetTarget(h, SpringParameters.Smooth);
+            }
+        }
+
+        private void BringActiveTabIntoView()
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                var tab = _openTabs.FirstOrDefault(t => t.TabId == _currentTabId);
+                if (tab == null) return;
+                var ic = _isSidebarOpen ? VerticalTabsControl : HorizontalTabsControl;
+                (ic.ItemContainerGenerator.ContainerFromItem(tab) as FrameworkElement)?.BringIntoView();
+            }, DispatcherPriority.Loaded);
+        }
+
+        // ════════════════════════ TAB: XUẤT HIỆN / BIẾN MẤT ════════════════════════
+
+        private void TabCapsule_Loaded(object sender, RoutedEventArgs e)
+        {
+            if (sender is Border b) AnimateTabEntrance(b, vertical: false);
+        }
+
+        private void VTabCapsule_Loaded(object sender, RoutedEventArgs e)
+        {
+            if (sender is SquircleBorder b) AnimateTabEntrance(b, vertical: true);
+        }
+
+        private void AnimateTabEntrance(FrameworkElement capsule, bool vertical)
+        {
+            if (capsule.DataContext is not BrowserTabItem tab || !tab.IsEntering) return;
+            tab.IsEntering = false;
+
+            var slot = VisualTreeHelper.GetParent(capsule) as FrameworkElement;
+            double full = slot == null ? 0 : (vertical ? slot.ActualHeight : slot.ActualWidth);
+            // Luôn dùng ScaleTransform riêng: Freezable khai báo trong template có thể đã bị đóng băng (chỉ đọc).
+            if (slot == null || full <= 1)
+            {
+                capsule.ClearValue(UIElement.OpacityProperty);
+                return;
+            }
+
+            var scale = new ScaleTransform(0.6, 0.6);
+            capsule.RenderTransform = scale;
+
+            slot.ClipToBounds = true;
+            capsule.Opacity = 0;
+
+            var spring = _motion.CreateSpring(0, SpringParameters.FluidIsland, p =>
+            {
+                double size = Math.Max(0, full * Math.Min(p, 1.04));
+                if (vertical) slot.Height = size; else slot.Width = size;
+
+                capsule.Opacity = Math.Clamp(p, 0, 1);
+                double sc = 0.6 + 0.4 * p;
+                scale.ScaleX = sc;
+                scale.ScaleY = sc;
+                UpdateActiveTabMatchedGeometry();
+            }, () =>
+            {
+                slot.ClearValue(vertical ? FrameworkElement.HeightProperty : FrameworkElement.WidthProperty);
+                slot.ClipToBounds = false;
+                capsule.ClearValue(UIElement.OpacityProperty);
+                scale.ScaleX = 1; scale.ScaleY = 1;
+                UpdateActiveTabMatchedGeometry();
+            }, precision: 0.002);
+
+            spring.SetTarget(1.0, SpringParameters.FluidIsland, initialVelocity: 1.5);
+        }
+
+        /// <summary>Thu nhỏ + mờ dần thẻ rồi mới gỡ khỏi danh sách để các thẻ bên cạnh trượt khít lại.</summary>
+        private void AnimateTabRemoval(BrowserTabItem tab, Action finish)
+        {
+            if (!_removingTabs.Add(tab)) return;
+
+            bool vertical = _isSidebarOpen;
+            var ic = vertical ? VerticalTabsControl : HorizontalTabsControl;
+            var slot = ic.ItemContainerGenerator.ContainerFromItem(tab) as FrameworkElement;
+            double full = slot == null ? 0 : (vertical ? slot.ActualHeight : slot.ActualWidth);
+
+            if (slot == null || full <= 1)
+            {
+                _removingTabs.Remove(tab);
+                finish();
+                return;
+            }
+
+            slot.ClipToBounds = true;
+
+            var spring = _motion.CreateSpring(1.0, SpringParameters.Snappy, p =>
+            {
+                double c = Math.Clamp(p, 0, 1);
+                if (vertical) slot.Height = full * c; else slot.Width = full * c;
+                slot.Opacity = c;
+                UpdateActiveTabMatchedGeometry();
+            }, () =>
+            {
+                _removingTabs.Remove(tab);
+                finish();
+            }, precision: 0.01);
+
+            spring.SetTarget(0, SpringParameters.Snappy);
+        }
+
+        // ════════════════════════ DYNAMIC ISLAND ════════════════════════
+
+        private sealed class IslandPanel
+        {
+            public FrameworkElement Element { get; }
+            public SpringScalar Spring { get; set; } = null!;
+            public IslandPanel(FrameworkElement element) => Element = element;
+        }
+
+        private IslandPanel CreateIslandPanel(FrameworkElement el)
+        {
+            var scale = new ScaleTransform(0.86, 0.86);
+            var blur = new BlurEffect { Radius = 0, RenderingBias = RenderingBias.Performance };
+
+            el.RenderTransform = scale;
+            el.RenderTransformOrigin = new Point(0.5, 0.5);
+            el.Opacity = 0;
+            el.Visibility = Visibility.Collapsed;
+
+            var panel = new IslandPanel(el);
+            panel.Spring = _motion.CreateSpring(0, SpringParameters.Snappy, p =>
+            {
+                double c = Math.Clamp(p, 0, 1);
+                el.Opacity = c;
+
+                double s = 0.86 + 0.14 * p;
+                scale.ScaleX = s;
+                scale.ScaleY = s;
+
+                // Nội dung nhòe đi khi biến hình, rõ nét khi ổn định (như Dynamic Island thật)
+                double r = (1.0 - c) * 7.0;
+                if (r < 0.3)
+                {
+                    if (el.Effect != null) el.Effect = null;
+                }
+                else
+                {
+                    blur.Radius = r;
+                    if (!ReferenceEquals(el.Effect, blur)) el.Effect = blur;
+                }
+            }, () =>
+            {
+                if (panel.Spring.Target <= 0.001) el.Visibility = Visibility.Collapsed;
+            }, precision: 0.002);
+
+            return panel;
+        }
+
+        private static void SetPanel(IslandPanel panel, bool show)
+        {
+            if (show)
+            {
+                panel.Element.Visibility = Visibility.Visible;
+                panel.Spring.SetTarget(1.0, SpringParameters.FluidIsland);
+            }
+            else if (panel.Element.Visibility == Visibility.Visible)
+            {
+                panel.Spring.SetTarget(0, SpringParameters.Snappy);
+            }
+        }
+
+        private void ApplyIslandScale()
+        {
+            double s = _islandScale.Current * _islandTouch.Current;
+            IslandScale.ScaleX = s;
+            IslandScale.ScaleY = s;
+        }
+
+        private void InitializeIslandSprings()
+        {
+            _panelMedia = CreateIslandPanel(IslandMediaPanel);
+            _panelDownload = CreateIslandPanel(IslandDownloadPanel);
+            _panelToast = CreateIslandPanel(IslandToastPanel);
+
+            _islandWidth = _motion.CreateSpring(0, SpringParameters.FluidIsland, w => DynamicIslandBorder.Width = Math.Max(0, w), () =>
+            {
+                if (_islandMode == DynamicIslandMode.Hidden && _islandWidth.Current < 1)
+                    DynamicIslandBorder.Visibility = Visibility.Collapsed;
+            }, precision: 0.15);
+
+            _islandScale = _motion.CreateSpring(0.82, SpringParameters.FluidIsland, _ => ApplyIslandScale());
+            _islandTouch = _motion.CreateSpring(1.0, SpringParameters.Playful, _ => ApplyIslandScale());
+            _islandOpacity = _motion.CreateSpring(0, SpringParameters.Snappy, o => DynamicIslandBorder.Opacity = Math.Clamp(o, 0, 1));
+
+            _islandProgress = _motion.CreateSpring(0, SpringParameters.Smooth, pct =>
+            {
+                double f = Math.Clamp(pct / 100.0, 0, 1);
+                IslandProgressFillCol.Width = new GridLength(f, GridUnitType.Star);
+                IslandProgressRestCol.Width = new GridLength(1.0 - f, GridUnitType.Star);
+            }, precision: 0.05);
+
+            _islandArrowY = _motion.CreateSpring(0, SpringParameters.Playful, y => IslandArrowTranslate.Y = y, precision: 0.02);
+
+            // Hover / nhấn trực tiếp lên Island (nhân với scale của trạng thái)
+            DynamicIslandBorder.MouseEnter += (_, _) => _islandTouch.SetTarget(1.04, SpringParameters.Smooth);
+            DynamicIslandBorder.MouseLeave += (_, _) => _islandTouch.SetTarget(1.0, SpringParameters.Smooth);
+            DynamicIslandBorder.PreviewMouseLeftButtonDown += (_, _) => _islandTouch.SetTarget(0.93, SpringParameters.Snappy);
+            DynamicIslandBorder.PreviewMouseLeftButtonUp += (_, _) =>
+                _islandTouch.SetTarget(DynamicIslandBorder.IsMouseOver ? 1.04 : 1.0, SpringParameters.Playful, 1.4);
+        }
+
+        private void RefreshDynamicIslandState()
+        {
+            if (_isDownloadingActive)
+            {
+                SetDynamicIsland(DynamicIslandMode.Downloading);
+                return;
+            }
+
+            int mediaCount = _tabMediaMap.TryGetValue(_currentTabId, out var list) ? list.Count : 0;
+            if (mediaCount > 0)
+            {
+                RollText(TxtMediaCount, mediaCount.ToString(), _mediaCountY, _mediaCountO, up: mediaCount > _lastMediaCount);
+                if (mediaCount > _lastMediaCount) _islandArrowY.Impulse(55.0, SpringParameters.Playful);
+                _lastMediaCount = mediaCount;
+                SetDynamicIsland(DynamicIslandMode.MediaReady);
+                return;
+            }
+
+            _lastMediaCount = 0;
+            SetDynamicIsland(DynamicIslandMode.Hidden);
+        }
+
+        private void SetDynamicIsland(DynamicIslandMode mode, string? toastText = null)
+        {
+            _islandMode = mode;
+
+            if (mode == DynamicIslandMode.Toast && toastText != null)
+                TxtIslandToast.Text = toastText;
+
+            if (mode != DynamicIslandMode.Hidden)
+                DynamicIslandBorder.Visibility = Visibility.Visible;
+
+            SetPanel(_panelMedia, mode == DynamicIslandMode.MediaReady);
+            SetPanel(_panelDownload, mode == DynamicIslandMode.Downloading);
+            SetPanel(_panelToast, mode == DynamicIslandMode.Toast);
+
+            switch (mode)
+            {
+                case DynamicIslandMode.Hidden:
+                    _islandWidth.SetTarget(0, SpringParameters.Smooth);
+                    _islandScale.SetTarget(0.78, SpringParameters.Smooth);
+                    _islandOpacity.SetTarget(0, SpringParameters.Snappy);
+                    break;
+
+                case DynamicIslandMode.MediaReady:
+                    _islandWidth.SetTarget(94, SpringParameters.FluidIsland);
+                    _islandScale.SetTarget(1.0, SpringParameters.FluidIsland, initialVelocity: 0.9);
+                    _islandOpacity.SetTarget(1.0, SpringParameters.Snappy);
+                    break;
+
+                case DynamicIslandMode.Downloading:
+                    _islandWidth.SetTarget(268, SpringParameters.FluidIsland);
+                    _islandScale.SetTarget(1.0, SpringParameters.FluidIsland);
+                    _islandOpacity.SetTarget(1.0, SpringParameters.Snappy);
+                    _islandProgress.SetTarget(_currentDownloadPercent, SpringParameters.Smooth);
+                    break;
+
+                case DynamicIslandMode.Toast:
+                    // Đo chính xác chiều rộng chữ (có dấu tiếng Việt) thay vì ước lượng theo số ký tự.
+                    TxtIslandToast.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                    double toastWidth = Math.Clamp(TxtIslandToast.DesiredSize.Width + 7 + 6 + 20 + 6, 148, 330);
+                    _islandWidth.SetTarget(toastWidth, SpringParameters.FluidIsland);
+                    _islandScale.SetTarget(1.0, SpringParameters.FluidIsland, initialVelocity: 1.1);
+                    _islandOpacity.SetTarget(1.0, SpringParameters.Snappy);
+                    break;
+            }
+        }
+
+        private async void ShowIslandToast(string message, int durationMs = 2400)
+        {
+            _toastCts?.Cancel();
+            var cts = new CancellationTokenSource();
+            _toastCts = cts;
+
+            SetDynamicIsland(DynamicIslandMode.Toast, message);
+
+            try
+            {
+                await Task.Delay(durationMs, cts.Token);
+                if (!cts.IsCancellationRequested) RefreshDynamicIslandState();
+            }
+            catch (TaskCanceledException) { }
+        }
+
+        private void DynamicIsland_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            bool hasMedia = _tabMediaMap.TryGetValue(_currentTabId, out var list) && list.Count > 0;
+
+            if (_islandMode == DynamicIslandMode.MediaReady ||
+                (_islandMode == DynamicIslandMode.Downloading && hasMedia))
+            {
+                _mediaSheet.Toggle();
+            }
+        }
+
+        // ════════════════════════ MICRO-INTERACTION ════════════════════════
+
+        private void RollText(TextBlock tb, string text, SpringScalar y, SpringScalar o, bool up)
+        {
+            if (tb.Text == text) return;
+            tb.Text = text;
+
+            y.Snap(up ? 9 : -9);
+            o.Snap(0);
+            y.SetTarget(0, SpringParameters.Playful);
+            o.SetTarget(1, SpringParameters.Snappy);
+        }
+
+        /// <summary>Gọi từ luồng UI mỗi khi cập nhật số quảng cáo đã chặn (đã gom theo lô).</summary>
+        private void OnAdsBlockedBatch(long count)
+        {
+            RollText(TxtShieldCount, count.ToString(), _shieldCountY, _shieldCountO, up: true);
+            _shieldScale.Impulse(3.2, SpringParameters.Playful);
+            _shieldPulse.Snap(0);
+            _shieldPulse.SetTarget(1.0, SpringParameters.Smooth);
+        }
+
+        private void SetPausePlayIcon(bool paused)
+        {
+            PauseResumePath.Data = paused ? PlayIconGeometry : PauseIconGeometry;
+
+            _pausePlayScale.Snap(0.35);
+            _pausePlayScale.SetTarget(1.0, SpringParameters.Playful);
+            _pausePlayAngle.Snap(-70);
+            _pausePlayAngle.SetTarget(0, SpringParameters.Smooth);
+        }
+
+        private void UpdateBookmarkIconState(string url, bool animate = false)
+        {
+            bool saved = _bookmarks.Any(b => b.Url.Equals(url, StringComparison.OrdinalIgnoreCase));
+
+            if (!saved)
+            {
+                BookmarkStarPath.Stroke = MutedIconBrush;
+                BookmarkStarPath.Fill = Brushes.Transparent;
+                _bookmarkDraw.Snap(1.0);
+                _starFill.Opacity = 0;
+                return;
+            }
+
+            BookmarkStarPath.Stroke = BookmarkedBrush;
+            BookmarkStarPath.Fill = _starFill;
+
+            if (animate)
+            {
+                _bookmarkDraw.Snap(0);
+                _bookmarkDraw.SetTarget(1.0, SpringParameters.Smooth);
+                _bookmarkScale.Impulse(4.5, SpringParameters.Playful);
+            }
+            else
+            {
+                _bookmarkDraw.Snap(1.0);
+                _starFill.Opacity = 1;
+            }
+        }
+
+        // ════════════════════════ TẤM KÍNH NỔI (matched geometry + spring ngắt được) ════════════════════════
+
+        /// <summary>
+        /// Một tấm kính nằm TRONG cửa sổ (không còn Popup HWND) nên phủ lên được WebView2CompositionControl và
+        /// lấy mẫu trang web phía sau. Mở bằng spring từ chính nút gọi nó, đóng bằng spring, ngắt giữa chừng được.
+        /// </summary>
+        private sealed class GlassSheet
+        {
+            private readonly FrameworkElement _layer;
+            private readonly FrameworkElement _root;
+            private readonly FrameworkElement _anchor;
+            private readonly FrameworkElement? _content;
+            private readonly Action<GlassSheet> _opening;
+            private readonly Action _opened;
+            private readonly ScaleTransform _scale = new(1, 1);
+            private readonly TranslateTransform _translate = new();
+            private readonly SpringScalar _progress;
+
+            private double _sx0 = 0.88, _sy0 = 0.88, _y0 = -6;
+            private bool _closing;
+
+            public FrameworkElement Root => _root;
+            public FrameworkElement Anchor => _anchor;
+            public bool IsVisible => _root.Visibility == Visibility.Visible;
+            public bool IsOpen => IsVisible && !_closing;
+
+            public GlassSheet(AppleMotionEngine motion, FrameworkElement layer, FrameworkElement root, FrameworkElement anchor,
+                              FrameworkElement? content, Action<GlassSheet> opening, Action opened)
+            {
+                _layer = layer; _root = root; _anchor = anchor; _content = content;
+                _opening = opening; _opened = opened;
+
+                _root.RenderTransform = new TransformGroup { Children = { _scale, _translate } };
+                _root.Opacity = 0;
+                _root.Visibility = Visibility.Collapsed;
+
+                _progress = motion.CreateSpring(0, SpringParameters.FluidIsland, Apply, precision: 0.002);
+            }
+
+            private void Apply(double p)
+            {
+                bool reduced = GlassManager.Instance.MotionReduced;
+
+                // Reduced Motion: không co giãn / trượt, chỉ chuyển độ mờ
+                _scale.ScaleX = reduced ? 1.0 : _sx0 + (1.0 - _sx0) * p;
+                _scale.ScaleY = reduced ? 1.0 : _sy0 + (1.0 - _sy0) * p;
+                _translate.Y = reduced ? 0.0 : _y0 * (1.0 - p);
+
+                _root.Opacity = Math.Clamp(p * 2.0, 0, 1);
+                if (_content != null) _content.Opacity = Math.Clamp((p - 0.25) * 2.2, 0, 1);
+
+                GlassManager.Instance.Poke();   // nền phía sau đang bị che/hé: lấy mẫu lại độ sáng
+            }
+
+            public void Open()
+            {
+                if (IsVisible)
+                {
+                    if (_closing)
+                    {
+                        _closing = false;
+                        _progress.SetTarget(1.0, SpringParameters.FluidIsland);   // ngắt lúc đang đóng -> mở lại mượt
+                    }
+                    return;
+                }
+
+                _opening(this);                      // đóng các tấm khác: không xếp kính chồng kính
+                _closing = false;
+
+                _scale.ScaleX = 1; _scale.ScaleY = 1; _translate.Y = 0;
+                _root.Visibility = Visibility.Visible;
+                _root.UpdateLayout();
+                Place();
+                ComputeOrigin();
+
+                _progress.Snap(0);
+                if (GlassManager.Instance.MotionReduced)
+                    _progress.SetTarget(1.0, SpringParameters.Snappy);
+                else
+                    _progress.SetTarget(1.0, SpringParameters.FluidIsland, initialVelocity: 1.8);
+
+                _opened();
+            }
+
+            public void Close()
+            {
+                if (!IsVisible || _closing) return;
+                _closing = true;
+                _progress.SetTarget(0, SpringParameters.Snappy, onSettledOnce: () =>
+                {
+                    if (!_closing) return;
+                    _closing = false;
+                    _root.Visibility = Visibility.Collapsed;
+                });
+            }
+
+            public void Toggle()
+            {
+                if (IsVisible)
+                {
+                    if (_closing) Open(); else Close();
+                }
+                else Open();
+            }
+
+            /// <summary>Căn mép phải của tấm kính theo mép phải của nút gọi nó, kẹp trong vùng nội dung.</summary>
+            private void Place()
+            {
+                try
+                {
+                    Rect a = _anchor.TransformToVisual(_layer).TransformBounds(new Rect(0, 0, _anchor.ActualWidth, _anchor.ActualHeight));
+                    double w = _root.ActualWidth, h = _root.ActualHeight;
+
+                    double left = Math.Clamp(a.Right - w, 10, Math.Max(10, _layer.ActualWidth - w - 10));
+                    double top = Math.Max(10, a.Bottom + 8);
+                    top = Math.Min(top, Math.Max(10, _layer.ActualHeight - h - 10));
+
+                    _root.Margin = new Thickness(left, top, 0, 0);
+                    _root.UpdateLayout();
+                }
+                catch { }
+            }
+
+            private void ComputeOrigin()
+            {
+                _sx0 = 0.88; _sy0 = 0.88; _y0 = -6;
+                _root.RenderTransformOrigin = new Point(0.5, 0.0);
+
+                try
+                {
+                    if (_root.ActualWidth <= 0 || _root.ActualHeight <= 0) return;
+
+                    // Tâm biến hình = tâm nút/đảo gọi tấm kính (nằm phía trên mép trên => oy âm)
+                    Point c = _anchor.TransformToVisual(_root).Transform(new Point(_anchor.ActualWidth / 2, _anchor.ActualHeight / 2));
+                    double ox = Math.Clamp(c.X / _root.ActualWidth, 0.0, 1.0);
+                    double oy = Math.Clamp(c.Y / _root.ActualHeight, -0.35, 0.0);
+                    _root.RenderTransformOrigin = new Point(ox, oy);
+
+                    _sx0 = Math.Clamp(_anchor.ActualWidth / _root.ActualWidth, 0.34, 0.9);
+                    _sy0 = Math.Clamp(_anchor.ActualHeight / _root.ActualHeight, 0.22, 0.9);
+                    _y0 = -4;
+                }
+                catch { }
+            }
+        }
+
+        private void InitializeSheets()
+        {
+            _tabSearchSheet = new GlassSheet(_motion, ContentRoot, TabSearchRoot, BtnTabSearch, TabSearchContent,
+                opening: CloseOtherSheets,
+                opened: () => Dispatcher.BeginInvoke(() => TxtSearchTabInput.Focus(), DispatcherPriority.Input));
+
+            _mediaSheet = new GlassSheet(_motion, ContentRoot, MediaRoot, DynamicIslandBorder, MediaContent,
+                opening: CloseOtherSheets, opened: () => { });
+
+            _menuSheet = new GlassSheet(_motion, ContentRoot, MainMenuRoot, BtnMainMenu, MainMenuContent,
+                opening: CloseOtherSheets, opened: () => { });
+        }
+
+        private void CloseOtherSheets(GlassSheet except)
+        {
+            foreach (var sheet in new[] { _tabSearchSheet, _mediaSheet, _menuSheet })
+                if (!ReferenceEquals(sheet, except)) sheet.Close();
+        }
+
+        private void CloseAllSheets() => CloseOtherSheets(null!);
+
+        private bool AnySheetVisible => _tabSearchSheet.IsVisible || _mediaSheet.IsVisible || _menuSheet.IsVisible;
+
+        /// <summary>Bấm ra ngoài tấm kính (kể cả lên trang web, vì web không còn là HWND riêng) thì đóng lại.</summary>
+        private void Window_PreviewMouseDown(object sender, MouseButtonEventArgs e)
+        {
+            if (!AnySheetVisible) return;
+
+            foreach (var sheet in new[] { _tabSearchSheet, _mediaSheet, _menuSheet })
+            {
+                if (!sheet.IsVisible) continue;
+                if (IsInside(e.OriginalSource as DependencyObject, sheet.Root) ||
+                    IsInside(e.OriginalSource as DependencyObject, sheet.Anchor))
+                    continue;
+                sheet.Close();
+            }
+        }
+
+        private static bool IsInside(DependencyObject? node, DependencyObject container)
+        {
+            while (node != null)
+            {
+                if (ReferenceEquals(node, container)) return true;
+                node = (node is Visual || node is System.Windows.Media.Media3D.Visual3D)
+                    ? VisualTreeHelper.GetParent(node)
+                    : LogicalTreeHelper.GetParent(node);
+            }
+            return false;
+        }
+
+        // ════════════════════════ THANH THẺ DỌC: CỬ CHỈ NGẮT ĐƯỢC ════════════════════════
+
+        private void InitializeSidebarSprings()
+        {
+            // "Độ rộng lộ ra" 0..232 điều khiển độ trượt của tấm kính nổi (WebView không còn bị co mỗi khung hình)
+            _sidebarWidth = _motion.CreateSpring(0, SpringParameters.Smooth, w =>
+            {
+                double c = Math.Max(0, w);
+                SidebarSlide.X = Math.Min(c - (SidebarFullWidth + 18), 14);
+                if (c > 0.5 && VerticalTabSidebar.Visibility != Visibility.Visible)
+                    VerticalTabSidebar.Visibility = Visibility.Visible;
+                GlassManager.Instance.Poke();
+            }, () =>
+            {
+                if (!_isSidebarOpen && !_isDraggingSidebar && _sidebarWidth.Current < 1)
+                    VerticalTabSidebar.Visibility = Visibility.Collapsed;
+            }, precision: 0.15);
+
+            _sidebarParallaxX = _motion.CreateSpring(-24, SpringParameters.Smooth, x => SidebarTranslate.X = x, precision: 0.05);
+
+            // Split view: tỉ lệ cột phụ / cột chính chạy bằng spring (có thể nảy nhẹ)
+            _splitFraction = _motion.CreateSpring(0, SpringParameters.Smooth, f =>
+            {
+                double c = Math.Max(0, f);
+                SplitViewColumn.Width = new GridLength(c, GridUnitType.Star);
+                if (c > 0.01 && SplitViewContainer.Visibility != Visibility.Visible)
+                    SplitViewContainer.Visibility = Visibility.Visible;
+            }, () =>
+            {
+                if (!_splitOpen && _splitFraction.Current < 0.01)
+                    SplitViewContainer.Visibility = Visibility.Collapsed;
+            }, precision: 0.002);
+        }
+
+        private void SetVerticalSidebarOpen(bool open, double? flickVelocity = null)
+        {
+            _isSidebarOpen = open;
+
+            if (open)
+            {
+                _hasInitialVPill = false;           // bố cục đã thay đổi: lần cập nhật tới sẽ "snap" đúng chỗ
+                HorizontalTabsScroll.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                _hasInitialTabPill = false;
+                HorizontalTabsScroll.Visibility = Visibility.Visible;
+            }
+
+            _sidebarWidth.SetTarget(open ? SidebarFullWidth : 0, SpringParameters.Smooth, flickVelocity);
+            _sidebarParallaxX.SetTarget(open ? 0 : -24, SpringParameters.Smooth);
+
+            ScheduleActiveTabGeometryUpdate();
+            if (open) BringActiveTabIntoView();
+        }
+
+        private void BtnToggleVerticalTabs_Click(object sender, RoutedEventArgs e)
+        {
+            _menuSheet.Close();
+            SetVerticalSidebarOpen(!_isSidebarOpen);
+        }
+
+        private void SidebarDragGrip_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            _isDraggingSidebar = true;
+            _dragMoved = false;
+
+            // "Chộp" thanh đang bay: dừng spring tại chỗ rồi bám theo tay.
+            _sidebarWidth.Stop();
+            _sidebarParallaxX.Stop();
+
+            _dragStartX = e.GetPosition(this).X;
+            _dragStartWidth = _sidebarWidth.Current;
+            _sidebarVelocity.Reset(_dragStartWidth);
+
+            ((UIElement)sender).CaptureMouse();
+            e.Handled = true;
+        }
+
+        private void SidebarDragGrip_MouseMove(object sender, MouseEventArgs e)
+        {
+            if (!_isDraggingSidebar) return;
+
+            double x = e.GetPosition(this).X;           // đơn vị DIP, đúng cả khi màn hình scale 125–200%
+            double raw = _dragStartWidth + (x - _dragStartX);
+            if (Math.Abs(x - _dragStartX) > 3) _dragMoved = true;
+
+            double visual = Math.Max(0, MotionMath.Rubberband(raw, 0, SidebarFullWidth));
+
+            _sidebarVelocity.AddSample(visual);
+            _sidebarWidth.Snap(visual);
+
+            double progress = Math.Clamp(visual / SidebarFullWidth, 0, 1);
+            _sidebarParallaxX.Snap(-24.0 * (1.0 - progress));
+        }
+
+        private void SidebarDragGrip_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (!_isDraggingSidebar) return;
+            _isDraggingSidebar = false;
+            ((UIElement)sender).ReleaseMouseCapture();
+
+            if (!_dragMoved)
+            {
+                // Chỉ bấm, không kéo: đổi trạng thái.
+                SetVerticalSidebarOpen(!_isSidebarOpen);
+                return;
+            }
+
+            double velocity = _sidebarVelocity.ComputeVelocity();
+            double projected = MotionMath.Project(_sidebarWidth.Current, velocity);
+            bool shouldOpen = projected > SidebarFullWidth * 0.5;
+
+            SetVerticalSidebarOpen(shouldOpen, flickVelocity: velocity);
+        }
+
+        private void TopGlassChrome_MouseMove(object sender, MouseEventArgs e)
+        {
+            if (TopGlassChrome.ActualWidth <= 0 || TopGlassChrome.ActualHeight <= 0) return;
+            Point pos = e.GetPosition(TopGlassChrome);
+            _pointerX.SetTarget(pos.X / TopGlassChrome.ActualWidth, SpringParameters.Gentle);
+            _pointerY.SetTarget(pos.Y / TopGlassChrome.ActualHeight, SpringParameters.Gentle);
+        }
+
+        // ════════════════════════ SPLIT VIEW ════════════════════════
+
+        private void SetSplitViewOpen(bool open)
+        {
+            _splitOpen = open;
+            if (open) SplitViewContainer.Visibility = Visibility.Visible;
+            _splitFraction.SetTarget(open ? 1.0 : 0.0, SpringParameters.Smooth);
+        }
+    }
+}
