@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Threading;
@@ -79,9 +80,16 @@ namespace LocalMediaBrowser
         private double _dragStartX;
         private double _dragStartWidth;
 
-        // ───────── split view ─────────
+        // ───────── split view & giới hạn tần số kéo (Stopwatch FPS limiter) ─────────
         private SpringScalar _splitFraction = null!;
         private bool _splitOpen;
+        private double _splitRatio = 1.0;        // tỉ lệ chiều rộng cột phụ / cột chính (1.0 = 50/50)
+        private bool _isDraggingSplit;
+        private bool _splitSpringGlassSuspended;
+        private readonly Stopwatch _splitThrottleClock = Stopwatch.StartNew();
+        private long _lastSplitLayoutMs = -100;
+        private long _lastWebAreaResizeMs = -100;
+        private const long SplitLayoutMinIntervalMs = 20;   // tối đa ~50 FPS khi co giãn WebView2 để không nghẽn Dispatcher
 
         // ───────── popup kính ─────────
         private GlassSheet _tabSearchSheet = null!;
@@ -369,6 +377,8 @@ namespace LocalMediaBrowser
         private void AnimateTabEntrance(FrameworkElement capsule, bool vertical)
         {
             if (capsule.DataContext is not BrowserTabItem tab || !tab.IsEntering) return;
+            // Hai ItemsControl (ngang & dọc) cùng trỏ tới _openTabs: chỉ thanh đang hiển thị mới được tiêu thụ IsEntering.
+            if (vertical != _isSidebarOpen) return;
             tab.IsEntering = false;
 
             var slot = VisualTreeHelper.GetParent(capsule) as FrameworkElement;
@@ -864,9 +874,14 @@ namespace LocalMediaBrowser
                 if (!ReferenceEquals(sheet, except)) sheet.Close();
         }
 
-        private void CloseAllSheets() => CloseOtherSheets(null!);
+        private void CloseAllSheets()
+        {
+            CloseOtherSheets(null!);
+            if (QualityDialogOverlay.Visibility == Visibility.Visible)
+                QualityDialogOverlay.Visibility = Visibility.Collapsed;
+        }
 
-        private bool AnySheetVisible => _tabSearchSheet.IsVisible || _mediaSheet.IsVisible || _menuSheet.IsVisible;
+        private bool AnySheetVisible => _tabSearchSheet.IsVisible || _mediaSheet.IsVisible || _menuSheet.IsVisible || QualityDialogOverlay.Visibility == Visibility.Visible;
 
         /// <summary>Bấm ra ngoài tấm kính (kể cả lên trang web, vì web không còn là HWND riêng) thì đóng lại.</summary>
         private void Window_PreviewMouseDown(object sender, MouseButtonEventArgs e)
@@ -915,18 +930,48 @@ namespace LocalMediaBrowser
 
             _sidebarParallaxX = _motion.CreateSpring(-24, SpringParameters.Smooth, x => SidebarTranslate.X = x, precision: 0.05);
 
-            // Split view: tỉ lệ cột phụ / cột chính chạy bằng spring (có thể nảy nhẹ)
+            // Split view: giới hạn tần số cập nhật GridLength bằng Stopwatch + tạm ngưng GlassManager trong lúc co giãn
             _splitFraction = _motion.CreateSpring(0, SpringParameters.Smooth, f =>
             {
-                double c = Math.Max(0, f);
-                SplitViewColumn.Width = new GridLength(c, GridUnitType.Star);
-                if (c > 0.01 && SplitViewContainer.Visibility != Visibility.Visible)
-                    SplitViewContainer.Visibility = Visibility.Visible;
+                double c = Math.Clamp(f, 0, 1.2);
+                if (c > 0.01)
+                {
+                    if (SplitViewContainer.Visibility != Visibility.Visible)
+                        SplitViewContainer.Visibility = Visibility.Visible;
+                    if (_splitOpen && SplitViewSplitter.Visibility != Visibility.Visible)
+                        SplitViewSplitter.Visibility = Visibility.Visible;
+                }
+
+                long nowMs = _splitThrottleClock.ElapsedMilliseconds;
+                bool nearTarget = Math.Abs(f - _splitFraction.Target) < 0.01;
+                if (!nearTarget && nowMs - _lastSplitLayoutMs < SplitLayoutMinIntervalMs)
+                    return;
+                _lastSplitLayoutMs = nowMs;
+
+                double targetRatio = _splitRatio * c;
+                MainWebColumn.Width = new GridLength(1.0, GridUnitType.Star);
+                SplitViewColumn.Width = new GridLength(Math.Max(0, targetRatio), GridUnitType.Star);
             }, () =>
             {
+                if (_splitSpringGlassSuspended)
+                {
+                    _splitSpringGlassSuspended = false;
+                    GlassManager.Instance.SetSuspended(false);
+                }
+
                 if (!_splitOpen && _splitFraction.Current < 0.01)
+                {
+                    SplitViewColumn.Width = new GridLength(0, GridUnitType.Star);
+                    MainWebColumn.Width = new GridLength(1.0, GridUnitType.Star);
+                    SplitViewSplitter.Visibility = Visibility.Collapsed;
                     SplitViewContainer.Visibility = Visibility.Collapsed;
-            }, precision: 0.002);
+                }
+                else if (_splitOpen)
+                {
+                    MainWebColumn.Width = new GridLength(1.0, GridUnitType.Star);
+                    SplitViewColumn.Width = new GridLength(Math.Max(0.2, _splitRatio), GridUnitType.Star);
+                }
+            }, precision: 0.004);
         }
 
         private void SetVerticalSidebarOpen(bool open, double? flickVelocity = null)
@@ -1019,13 +1064,97 @@ namespace LocalMediaBrowser
             _pointerY.SetTarget(pos.Y / TopGlassChrome.ActualHeight, SpringParameters.Gentle);
         }
 
-        // ════════════════════════ SPLIT VIEW ════════════════════════
+        // ════════════════════════ SPLIT VIEW & SPLITTER THROTTLING ════════════════════════
 
         private void SetSplitViewOpen(bool open)
         {
             _splitOpen = open;
-            if (open) SplitViewContainer.Visibility = Visibility.Visible;
+            if (open)
+            {
+                SplitViewContainer.Visibility = Visibility.Visible;
+                SplitViewSplitter.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                SplitViewSplitter.Visibility = Visibility.Collapsed;
+            }
+
+            if (!_splitSpringGlassSuspended)
+            {
+                _splitSpringGlassSuspended = true;
+                GlassManager.Instance.SetSuspended(true);
+            }
+
+            _lastSplitLayoutMs = -100;
             _splitFraction.SetTarget(open ? 1.0 : 0.0, SpringParameters.Smooth);
+        }
+
+        private void WebArea_SizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            long nowMs = _splitThrottleClock.ElapsedMilliseconds;
+            if (nowMs - _lastWebAreaResizeMs < 16) return;
+            _lastWebAreaResizeMs = nowMs;
+
+            GlassManager.Instance.NotifyLayoutResizing();
+        }
+
+        private void SplitSplitter_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (!_splitOpen) return;
+
+            _isDraggingSplit = true;
+            _splitFraction.Stop();
+            if (_splitSpringGlassSuspended)
+            {
+                _splitSpringGlassSuspended = false;
+                GlassManager.Instance.SetSuspended(false);
+            }
+
+            GlassManager.Instance.SetSuspended(true);
+            _lastSplitLayoutMs = -100;
+            ((UIElement)sender).CaptureMouse();
+            e.Handled = true;
+        }
+
+        private void SplitSplitter_MouseMove(object sender, MouseEventArgs e)
+        {
+            if (!_isDraggingSplit || !_splitOpen) return;
+
+            // Giới hạn tốc độ cập nhật bố cục (~50 FPS) bằng Stopwatch để chuột polling 1000Hz không làm nghẽn Dispatcher.
+            long nowMs = _splitThrottleClock.ElapsedMilliseconds;
+            if (nowMs - _lastSplitLayoutMs < SplitLayoutMinIntervalMs) return;
+            _lastSplitLayoutMs = nowMs;
+
+            double splitterW = SplitViewSplitter.ActualWidth > 0 ? SplitViewSplitter.ActualWidth : 8.0;
+            double totalW = Math.Max(120.0, WebArea.ActualWidth - splitterW);
+            double x = Math.Clamp(e.GetPosition(WebArea).X, totalW * 0.18, totalW * 0.82);
+
+            double leftFrac = x / totalW;
+            double rightFrac = Math.Max(0.05, 1.0 - leftFrac);
+            _splitRatio = Math.Clamp(rightFrac / Math.Max(0.05, leftFrac), 0.22, 4.5);
+
+            MainWebColumn.Width = new GridLength(1.0, GridUnitType.Star);
+            SplitViewColumn.Width = new GridLength(_splitRatio, GridUnitType.Star);
+        }
+
+        private void SplitSplitter_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            EndSplitSplitterDrag(sender as UIElement);
+            e.Handled = true;
+        }
+
+        private void SplitSplitter_LostMouseCapture(object sender, MouseEventArgs e)
+        {
+            EndSplitSplitterDrag(null);
+        }
+
+        private void EndSplitSplitterDrag(UIElement? captureOwner)
+        {
+            if (!_isDraggingSplit) return;
+            _isDraggingSplit = false;
+            captureOwner?.ReleaseMouseCapture();
+            GlassManager.Instance.SetSuspended(false);
+            ScheduleActiveTabGeometryUpdate();
         }
     }
 }

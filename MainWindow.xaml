@@ -271,10 +271,10 @@
         <!-- ============ Thẻ ngang: nền "viên thuốc" do ActiveTabPill trượt bên dưới ============ -->
         <DataTemplate x:Key="HorizontalGlassTabTemplate">
             <Border x:Name="TabCapsule" CornerRadius="13" Margin="2,3" Padding="11,5" Height="28"
-                    Width="{Binding DisplayWidth}" Cursor="Hand"
+                    Width="{Binding DisplayWidth}" Cursor="Hand" Opacity="1"
                     Background="Transparent" BorderBrush="Transparent" BorderThickness="1"
                     RenderTransformOrigin="0.5,0.5"
-                    MouseLeftButtonDown="TabItem_MouseLeftButtonDown" Loaded="TabCapsule_Loaded">
+                    MouseLeftButtonDown="TabItem_MouseLeftButtonDown" MouseDown="TabItem_MouseDown" Loaded="TabCapsule_Loaded">
                 <Border.RenderTransform>
                     <ScaleTransform ScaleX="1" ScaleY="1"/>
                 </Border.RenderTransform>
@@ -312,17 +312,17 @@
                     <Setter TargetName="BtnTabClose" Property="Opacity" Value="0.65"/>
                 </DataTrigger>
                 <DataTrigger Binding="{Binding IsEntering}" Value="True">
-                    <Setter TargetName="TabCapsule" Property="Opacity" Value="0"/>
+                    <Setter TargetName="TabCapsule" Property="Opacity" Value="1"/>
                 </DataTrigger>
             </DataTemplate.Triggers>
         </DataTemplate>
 
         <!-- ============ Thẻ dọc: nền chọn do VerticalActivePill trượt bên dưới ============ -->
         <DataTemplate x:Key="VerticalGlassTabTemplate">
-            <local:SquircleBorder x:Name="VTabCapsule" CornerRadius="12" Margin="0,2" Padding="10,7" Cursor="Hand"
+            <local:SquircleBorder x:Name="VTabCapsule" CornerRadius="12" Margin="0,2" Padding="10,7" Cursor="Hand" Opacity="1"
                     Background="#0C808080" BorderBrush="Transparent" BorderThickness="1,1.1,1,0.8"
                     RenderTransformOrigin="0.5,0.5"
-                    MouseLeftButtonDown="TabItem_MouseLeftButtonDown" Loaded="VTabCapsule_Loaded">
+                    MouseLeftButtonDown="TabItem_MouseLeftButtonDown" MouseDown="TabItem_MouseDown" Loaded="VTabCapsule_Loaded">
                 <local:SquircleBorder.RenderTransform>
                     <ScaleTransform ScaleX="1" ScaleY="1"/>
                 </local:SquircleBorder.RenderTransform>
@@ -360,7 +360,7 @@
                     <Setter TargetName="VTabTitle" Property="FontWeight" Value="SemiBold"/>
                 </DataTrigger>
                 <DataTrigger Binding="{Binding IsEntering}" Value="True">
-                    <Setter TargetName="VTabCapsule" Property="Opacity" Value="0"/>
+                    <Setter TargetName="VTabCapsule" Property="Opacity" Value="1"/>
                 </DataTrigger>
             </DataTemplate.Triggers>
         </DataTemplate>
@@ -730,16 +730,29 @@
 
         <!-- ==================== KHÔNG GIAN NỘI DUNG (WebView2 composition + kính phủ lên) ==================== -->
         <Grid x:Name="ContentRoot" Grid.Row="1">
-            <!-- WebView2 chính + Split View -->
-            <Grid x:Name="WebArea">
+            <!-- WebView2 chính + Thanh kéo chia đôi + Split View -->
+            <Grid x:Name="WebArea" SizeChanged="WebArea_SizeChanged">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition x:Name="MainWebColumn" Width="1*"/>
+                    <ColumnDefinition x:Name="SplitSplitterColumn" Width="Auto"/>
                     <ColumnDefinition x:Name="SplitViewColumn" Width="0*"/>
                 </Grid.ColumnDefinitions>
 
-                <wv2:WebView2CompositionControl x:Name="WebView" Grid.Column="0"/>
+                <!-- Mỗi thẻ có một WebView2CompositionControl riêng (tạo trong MainWindow.Tabs.cs), chỉ thẻ đang chọn hiển thị. -->
+                <Grid x:Name="WebViewsHost" Grid.Column="0" Background="#070A12"/>
 
-                <Border x:Name="SplitViewContainer" Grid.Column="1" Visibility="Collapsed" BorderBrush="#28FFFFFF" BorderThickness="1,0,0,0" Background="#0A0E17" ClipToBounds="True">
+                <!-- Thanh kéo chia đôi Split View (giới hạn FPS bằng Stopwatch + tạm ngưng GlassSurface khi kéo) -->
+                <Border x:Name="SplitViewSplitter" Grid.Column="1" Width="8" Visibility="Collapsed"
+                        Background="#140A0E17" BorderBrush="#26FFFFFF" BorderThickness="1,0" Cursor="SizeWE"
+                        MouseLeftButtonDown="SplitSplitter_MouseLeftButtonDown"
+                        MouseMove="SplitSplitter_MouseMove"
+                        MouseLeftButtonUp="SplitSplitter_MouseLeftButtonUp"
+                        LostMouseCapture="SplitSplitter_LostMouseCapture">
+                    <Border Width="2.5" Height="36" CornerRadius="1.25" Background="#55FFFFFF"
+                            VerticalAlignment="Center" HorizontalAlignment="Center"/>
+                </Border>
+
+                <Border x:Name="SplitViewContainer" Grid.Column="2" Visibility="Collapsed" BorderBrush="#28FFFFFF" BorderThickness="0" Background="#0A0E17" ClipToBounds="True">
                     <Grid>
                         <Grid.RowDefinitions>
                             <RowDefinition Height="38"/>
@@ -758,7 +771,7 @@
                                 <Button Grid.Column="1" Style="{StaticResource GlassMinimalBtn}" Content="✕" Width="26" Height="26" Margin="6,0,0,0" FontSize="9.5" Click="BtnSplitView_Click"/>
                             </Grid>
                         </Border>
-                        <wv2:WebView2CompositionControl x:Name="SplitWebView" Grid.Row="1"/>
+                        <Grid x:Name="SplitWebViewHost" Grid.Row="1" Background="#070A12"/>
                     </Grid>
                 </Border>
             </Grid>
@@ -858,60 +871,177 @@
                 </local:GlassSurface>
             </Grid>
 
-            <Grid x:Name="MediaRoot" Visibility="Collapsed" Width="444" HorizontalAlignment="Left" VerticalAlignment="Top" Panel.ZIndex="20">
-                <local:GlassSurface Material="Clear" Thickness="1.6" CornerRadius="24" MaxHeight="440">
-        <StackPanel x:Name="MediaContent" Margin="14">
-                                    <TextBlock Text="VIDEO PHÁT HIỆN TRÊN TRANG" Foreground="#6EE7B7" FontSize="10.5" FontWeight="SemiBold" Margin="4,0,0,8"/>
-                                    <ListBox x:Name="LstDetectedMedia" MaxHeight="340" Background="Transparent" BorderThickness="0"
-                                             ItemContainerStyle="{StaticResource PlainListItem}"
-                                             ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-                                        <ListBox.ItemTemplate>
-                                            <DataTemplate>
-                                                <local:SquircleBorder Background="#1A808080" BorderBrush="{DynamicResource GlassEdge}" BorderThickness="1" CornerRadius="16" Padding="11" Margin="0,0,0,8">
-                                                    <StackPanel>
-                                                        <TextBlock Text="{Binding PageTitle}" Foreground="{DynamicResource GlassFg}" FontWeight="SemiBold" FontSize="12.5" TextTrimming="CharacterEllipsis"/>
-                                                        <TextBlock Text="{Binding CleanUrl}" Foreground="{DynamicResource GlassFgMuted}" FontSize="11" TextTrimming="CharacterEllipsis" Margin="0,2,0,9"/>
-                                                        <Grid>
-                                                            <Grid.ColumnDefinitions>
-                                                                <ColumnDefinition Width="*"/>
-                                                                <ColumnDefinition Width="Auto"/>
-                                                            </Grid.ColumnDefinitions>
-                                                            <ComboBox ItemsSource="{Binding Qualities}" SelectedItem="{Binding SelectedQuality}" DisplayMemberPath="Label" Height="28" VerticalContentAlignment="Center"/>
-                                                            <Button Grid.Column="1" Content="Tải xuống" Margin="8,0,0,0" Padding="14,0" Height="28" Cursor="Hand"
-                                                                    Background="#10B981" Foreground="White" BorderThickness="0" FontWeight="SemiBold"
-                                                                    Tag="{Binding}" Click="BtnDownloadNow_Click"/>
-                                                        </Grid>
-                                                    </StackPanel>
-                                                </local:SquircleBorder>
-                                            </DataTemplate>
-                                        </ListBox.ItemTemplate>
-                                    </ListBox>
-                                </StackPanel>
+            <Grid x:Name="MediaRoot" Visibility="Collapsed" Width="468" HorizontalAlignment="Left" VerticalAlignment="Top" Panel.ZIndex="20">
+                <local:GlassSurface Material="Clear" Thickness="1.6" CornerRadius="24" MaxHeight="460">
+                    <StackPanel x:Name="MediaContent" Margin="14">
+                        <DockPanel Margin="4,0,2,8">
+                            <TextBlock Text="VIDEO &amp; LUỒNG PHÁT HIỆN (3-TIER)" Foreground="#6EE7B7" FontSize="10.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                            <Button Style="{StaticResource GlassMinimalBtn}" Content="Tải trang này (yt-dlp)" Height="24" Padding="10,0" FontSize="11"
+                                    HorizontalAlignment="Right" Click="BtnDownloadCurrentPage_Click"/>
+                        </DockPanel>
+                        <ListBox x:Name="LstDetectedMedia" MaxHeight="360" Background="Transparent" BorderThickness="0"
+                                 ItemContainerStyle="{StaticResource PlainListItem}"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <local:SquircleBorder Background="#1A808080" BorderBrush="{DynamicResource GlassEdge}" BorderThickness="1" CornerRadius="16" Padding="11" Margin="0,0,0,8">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0" Margin="0,0,10,0" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding PageTitle}" Foreground="{DynamicResource GlassFg}" FontWeight="SemiBold" FontSize="12.5" TextTrimming="CharacterEllipsis"/>
+                                                <TextBlock Text="{Binding MetaSummary}" Foreground="{DynamicResource GlassFgMuted}" FontSize="11" TextTrimming="CharacterEllipsis" Margin="0,3,0,0"/>
+                                            </StackPanel>
+                                            <Button Grid.Column="1" Content="Chọn chất lượng ▾" Padding="13,0" Height="30" Cursor="Hand" VerticalAlignment="Center"
+                                                    Style="{StaticResource GlassMinimalBtn}" Background="#CC10B981" Foreground="White" FontWeight="SemiBold" FontSize="11.5"
+                                                    Tag="{Binding}" Click="BtnDownloadNow_Click"/>
+                                        </Grid>
+                                    </local:SquircleBorder>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </StackPanel>
                 </local:GlassSurface>
             </Grid>
 
             <Grid x:Name="MainMenuRoot" Visibility="Collapsed" Width="276" HorizontalAlignment="Left" VerticalAlignment="Top" Panel.ZIndex="20">
                 <local:GlassSurface Material="Regular" Thickness="1.7" CornerRadius="24">
-        <StackPanel x:Name="MainMenuContent" Margin="14">
-                                    <Button Style="{StaticResource GlassMenuItemBtn}" Content="Thẻ mới (Trang chủ)" Click="BtnNewTab_Click"/>
-                                    <Button Style="{StaticResource GlassMenuItemBtn}" Content="Cửa sổ Riêng tư" Click="BtnNewPrivateWindow_Click"/>
-                                    <Button Style="{StaticResource GlassMenuItemBtn}" Content="Bật / Tắt Thẻ dọc" Click="BtnToggleVerticalTabs_Click"/>
-                                    <Button Style="{StaticResource GlassMenuItemBtn}" Content="Đổi hình nền Trang Thẻ Mới" Click="BtnChangeNtpBg_Click"/>
-                                    <Button Style="{StaticResource GlassMenuItemBtn}" Content="Lịch sử duyệt web" Click="BtnShowHistory_Click"/>
-                                    <Button Style="{StaticResource GlassMenuItemBtn}" Content="Thư mục Tải xuống" Click="BtnOpenDownloadsFolder_Click"/>
-                                    <Button Style="{StaticResource GlassMenuItemBtn}" Content="Tiện ích mở rộng (Extensions)" Click="BtnExtensions_Click"/>
-                                    <Button Style="{StaticResource GlassMenuItemBtn}" Content="Công cụ nhà phát triển" Click="BtnOpenDevTools_Click"/>
-                                    <Separator Background="{DynamicResource GlassEdge}" Margin="8,6"/>
-                                    <TextBlock Text="DẤU TRANG ĐÃ LƯU" Foreground="{DynamicResource GlassFgMuted}" FontSize="10.5" FontWeight="SemiBold" Margin="10,2,0,4"/>
-                                    <ItemsControl x:Name="MenuBookmarksList" MaxHeight="135">
-                                        <ItemsControl.ItemTemplate>
-                                            <DataTemplate>
-                                                <Button Style="{StaticResource GlassMenuItemBtn}" Content="{Binding Name}" Padding="12,5" FontSize="12"
-                                                        Tag="{Binding Url}" Click="BookmarkItem_Click"/>
-                                            </DataTemplate>
-                                        </ItemsControl.ItemTemplate>
-                                    </ItemsControl>
+                    <StackPanel x:Name="MainMenuContent" Margin="14">
+                        <Button Style="{StaticResource GlassMenuItemBtn}" Content="Thẻ mới (Trang chủ)" Click="BtnNewTab_Click"/>
+                        <Button Style="{StaticResource GlassMenuItemBtn}" Content="Cửa sổ Riêng tư" Click="BtnNewPrivateWindow_Click"/>
+                        <Button Style="{StaticResource GlassMenuItemBtn}" Content="Bật / Tắt Thẻ dọc" Click="BtnToggleVerticalTabs_Click"/>
+                        <Button Style="{StaticResource GlassMenuItemBtn}" Content="Tải Video / Audio trang này" Click="BtnDownloadCurrentPage_Click"/>
+                        <Button Style="{StaticResource GlassMenuItemBtn}" Content="Đổi hình nền Trang Thẻ Mới" Click="BtnChangeNtpBg_Click"/>
+                        <Button Style="{StaticResource GlassMenuItemBtn}" Content="Lịch sử duyệt web" Click="BtnShowHistory_Click"/>
+                        <Button Style="{StaticResource GlassMenuItemBtn}" Content="Thư mục Tải xuống" Click="BtnOpenDownloadsFolder_Click"/>
+                        <Button Style="{StaticResource GlassMenuItemBtn}" Content="Tiện ích mở rộng (Extensions)" Click="BtnExtensions_Click"/>
+                        <Button Style="{StaticResource GlassMenuItemBtn}" Content="Công cụ nhà phát triển" Click="BtnOpenDevTools_Click"/>
+                        <Separator Background="{DynamicResource GlassEdge}" Margin="8,6"/>
+                        <TextBlock Text="DẤU TRANG ĐÃ LƯU" Foreground="{DynamicResource GlassFgMuted}" FontSize="10.5" FontWeight="SemiBold" Margin="10,2,0,4"/>
+                        <ItemsControl x:Name="MenuBookmarksList" MaxHeight="135">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Button Style="{StaticResource GlassMenuItemBtn}" Content="{Binding Name}" Padding="12,5" FontSize="12"
+                                            Tag="{Binding Url}" Click="BookmarkItem_Click"/>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
+                </local:GlassSurface>
+            </Grid>
+
+            <!-- ==================== HỘP THOẠI CHỌN CHẤT LƯỢNG TẢI XUỐNG (VIDEO 4K/HD & AUDIO MP3/M4A) ==================== -->
+            <Grid x:Name="QualityDialogOverlay" Visibility="Collapsed" Panel.ZIndex="30" Background="#88050811"
+                  MouseLeftButtonDown="QualityDialogBackdrop_MouseLeftButtonDown">
+                <local:GlassSurface x:Name="QualityDialogCard" Material="Regular" Thickness="1.8" CornerRadius="26"
+                                    Width="512" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                    MouseLeftButtonDown="QualityDialogCard_MouseLeftButtonDown">
+                    <StackPanel Margin="20,18">
+                        <DockPanel Margin="0,0,0,4">
+                            <Border Background="#2E10B981" CornerRadius="8" Padding="8,2" VerticalAlignment="Center">
+                                <TextBlock x:Name="TxtQualitySourceBadge" Text="YT-DLP • FFMPEG" Foreground="#6EE7B7" FontSize="10.5" FontWeight="Bold"/>
+                            </Border>
+                            <Button Style="{StaticResource GhostBtn}" Content="✕" Width="26" Height="26" HorizontalAlignment="Right"
+                                    Click="BtnCancelQualityDialog_Click"/>
+                        </DockPanel>
+
+                        <TextBlock x:Name="TxtQualityDialogTitle" Text="Chọn chất lượng tải xuống" Foreground="{DynamicResource GlassFg}"
+                                   FontSize="15" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Margin="0,4,0,2"/>
+                        <TextBlock x:Name="TxtQualityDialogUrl" Text="" Foreground="{DynamicResource GlassFgMuted}"
+                                   FontSize="11" TextTrimming="CharacterEllipsis" Margin="0,0,0,14"/>
+
+                        <!-- Tùy chọn 1: High-Quality Video (1080p / 2K / 4K + FFmpeg Auto Audio Muxing) -->
+                        <local:SquircleBorder x:Name="CardHighVideo" CornerRadius="15" Padding="12,10" Margin="0,0,0,8" Cursor="Hand"
+                                              Background="#2838BDF8" BorderBrush="#9938BDF8" BorderThickness="1.4"
+                                              MouseLeftButtonDown="QualityOptionCard_Click" Tag="HighVideo">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                                    <TextBlock Text="High-Quality Video (1080p / 2K / 4K)" Foreground="{DynamicResource GlassFg}" FontWeight="SemiBold" FontSize="13"/>
+                                    <TextBlock Text="Ghép luồng hình + âm thanh tự động qua FFmpeg (MP4)" Foreground="{DynamicResource GlassFgMuted}" FontSize="11" Margin="0,2,0,0"/>
                                 </StackPanel>
+                                <ComboBox x:Name="CmbHighVideoCap" Grid.Column="1" Width="134" Height="28" SelectedIndex="0" VerticalContentAlignment="Center" VerticalAlignment="Center">
+                                    <ComboBoxItem Content="Tối đa (4K/2K)" Tag="2160"/>
+                                    <ComboBoxItem Content="1440p (2K QHD)" Tag="1440"/>
+                                    <ComboBoxItem Content="1080p Full HD" Tag="1080"/>
+                                </ComboBox>
+                            </Grid>
+                        </local:SquircleBorder>
+
+                        <!-- Tùy chọn 2: Low-Quality Video (720p / 480p / 360p) -->
+                        <local:SquircleBorder x:Name="CardLowVideo" CornerRadius="15" Padding="12,10" Margin="0,0,0,8" Cursor="Hand"
+                                              Background="#14808080" BorderBrush="{DynamicResource GlassEdge}" BorderThickness="1"
+                                              MouseLeftButtonDown="QualityOptionCard_Click" Tag="LowVideo">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                                    <TextBlock Text="Low-Quality Video (720p / 480p / 360p)" Foreground="{DynamicResource GlassFg}" FontWeight="SemiBold" FontSize="13"/>
+                                    <TextBlock Text="Tiết kiệm dung lượng, tải nhanh, tương thích mọi thiết bị" Foreground="{DynamicResource GlassFgMuted}" FontSize="11" Margin="0,2,0,0"/>
+                                </StackPanel>
+                                <ComboBox x:Name="CmbLowVideoCap" Grid.Column="1" Width="134" Height="28" SelectedIndex="0" VerticalContentAlignment="Center" VerticalAlignment="Center">
+                                    <ComboBoxItem Content="720p HD" Tag="720"/>
+                                    <ComboBoxItem Content="480p SD" Tag="480"/>
+                                    <ComboBoxItem Content="360p Nhẹ" Tag="360"/>
+                                </ComboBox>
+                            </Grid>
+                        </local:SquircleBorder>
+
+                        <!-- Tùy chọn 3: High-Quality Audio (MP3 320kbps / M4A 256kbps) -->
+                        <local:SquircleBorder x:Name="CardHighAudio" CornerRadius="15" Padding="12,10" Margin="0,0,0,8" Cursor="Hand"
+                                              Background="#14808080" BorderBrush="{DynamicResource GlassEdge}" BorderThickness="1"
+                                              MouseLeftButtonDown="QualityOptionCard_Click" Tag="HighAudio">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                                    <TextBlock Text="High-Quality Audio (MP3 320kbps / M4A 256kbps)" Foreground="{DynamicResource GlassFg}" FontWeight="SemiBold" FontSize="13"/>
+                                    <TextBlock Text="Trích xuất âm thanh chất lượng cao qua FFmpeg" Foreground="{DynamicResource GlassFgMuted}" FontSize="11" Margin="0,2,0,0"/>
+                                </StackPanel>
+                                <ComboBox x:Name="CmbHighAudioFmt" Grid.Column="1" Width="134" Height="28" SelectedIndex="0" VerticalContentAlignment="Center" VerticalAlignment="Center">
+                                    <ComboBoxItem Content="MP3 • 320kbps" Tag="mp3:320"/>
+                                    <ComboBoxItem Content="M4A • 256kbps" Tag="m4a:256"/>
+                                </ComboBox>
+                            </Grid>
+                        </local:SquircleBorder>
+
+                        <!-- Tùy chọn 4: Low-Quality Audio (MP3 128kbps / M4A 64kbps) -->
+                        <local:SquircleBorder x:Name="CardLowAudio" CornerRadius="15" Padding="12,10" Margin="0,0,0,14" Cursor="Hand"
+                                              Background="#14808080" BorderBrush="{DynamicResource GlassEdge}" BorderThickness="1"
+                                              MouseLeftButtonDown="QualityOptionCard_Click" Tag="LowAudio">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                                    <TextBlock Text="Low-Quality Audio (MP3 128kbps / M4A 64kbps)" Foreground="{DynamicResource GlassFg}" FontWeight="SemiBold" FontSize="13"/>
+                                    <TextBlock Text="Âm thanh nén nhẹ cho podcast, bài giảng, nghe ngoại tuyến" Foreground="{DynamicResource GlassFgMuted}" FontSize="11" Margin="0,2,0,0"/>
+                                </StackPanel>
+                                <ComboBox x:Name="CmbLowAudioFmt" Grid.Column="1" Width="134" Height="28" SelectedIndex="0" VerticalContentAlignment="Center" VerticalAlignment="Center">
+                                    <ComboBoxItem Content="MP3 • 128kbps" Tag="mp3:128"/>
+                                    <ComboBoxItem Content="M4A • 64kbps" Tag="m4a:64"/>
+                                </ComboBox>
+                            </Grid>
+                        </local:SquircleBorder>
+
+                        <DockPanel>
+                            <Button Style="{StaticResource GlassMinimalBtn}" Content="Huỷ" Width="96" Height="34" Click="BtnCancelQualityDialog_Click"/>
+                            <Button x:Name="BtnConfirmQualityDownload" Style="{StaticResource GlassMinimalBtn}" Content="Bắt đầu tải xuống"
+                                    Height="34" Padding="20,0" HorizontalAlignment="Right"
+                                    Background="#CC10B981" Foreground="White" FontWeight="SemiBold"
+                                    Click="BtnConfirmQualityDownload_Click"/>
+                        </DockPanel>
+                    </StackPanel>
                 </local:GlassSurface>
             </Grid>
         </Grid>

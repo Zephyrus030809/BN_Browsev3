@@ -32,8 +32,6 @@ namespace LocalMediaBrowser
         private readonly List<string> _browsingHistory = new();
         private int _nextTabId = 1;
         private int _currentTabId = 1;
-        private string _lastBasePageUrl = string.Empty;
-        private string _lastPageKey = string.Empty;
 
         private readonly Dictionary<int, ObservableCollection<DetectedMediaItem>> _tabMediaMap = new();
         private readonly Dictionary<int, HashSet<string>> _tabDeduplicationSet = new();
@@ -44,14 +42,10 @@ namespace LocalMediaBrowser
         private static readonly Regex SchemeRegex = new(@"^[a-z][a-z0-9+.\-]*://", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex LocalHostRegex = new(@"^(localhost|\d{1,3}(\.\d{1,3}){3})(:\d+)?([/?#].*)?$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-        private int _mediaGeneration;
-        private string _topLevelNavigationUri = string.Empty;
-        private string? _cosmeticScriptId;
-        private string? _splitCosmeticScriptId;
+        // Trạng thái điều hướng / adblock / media theo từng thẻ và Split View nằm trong MainWindow.Tabs.cs.
         private bool _extensionsAvailable = true;
 
         private CoreWebView2Environment? _webViewEnv;
-        private bool _splitViewInitialized = false;
 
         private readonly DatabaseManager _dbManager;
         private readonly MediaProcessor _mediaProcessor;
@@ -82,14 +76,17 @@ namespace LocalMediaBrowser
             LstClosedTabsSearch.ItemsSource = _recentlyClosedTabs;
             MenuBookmarksList.ItemsSource = _bookmarks;
 
-            GlassManager.Instance.Attach(this, WebView, Resources);
+            // Nguồn lấy mẫu nền cho kính = lưới chứa mọi WebView của các thẻ: chỉ WebView đang hiện được vẽ,
+            // nên GlassSurface luôn khúc xạ đúng thẻ đang chọn mà không cần gắn lại nguồn mỗi lần chuyển thẻ.
+            GlassManager.Instance.Attach(this, WebViewsHost, Resources);
             InitializeMotionSystem();
             InitializeDefaultBookmarks();
             LoadCustomNtpBackground();
             CreateNewTab("bn://newtab", switchToTab: true);
 
             Loaded += MainWindow_Loaded;
-            Closed += (_, _) => { _toastCts?.Cancel(); _motion.Dispose(); };
+            Activated += (_, _) => GlassManager.Instance.ActivateWindow(this, ActiveHost?.View ?? (FrameworkElement)WebViewsHost, Resources);
+            Closed += (_, _) => { _toastCts?.Cancel(); _motion.Dispose(); DisposeAllWebViews(); };
             SizeChanged += (_, _) => ScheduleActiveTabGeometryUpdate();
             PreviewKeyDown += Window_PreviewKeyDown;
             PreviewMouseDown += Window_PreviewMouseDown;
@@ -153,6 +150,20 @@ namespace LocalMediaBrowser
                 CreateNewTab("bn://newtab", switchToTab: true);
                 e.Handled = true;
             }
+            else if (ctrl && shift && key == Key.T)
+            {
+                if (_recentlyClosedTabs.Count > 0) ReopenClosedTab(_recentlyClosedTabs[0]);
+                e.Handled = true;
+            }
+            else if (ctrl && !shift && !alt && key >= Key.D1 && key <= Key.D9)
+            {
+                if (_openTabs.Count > 0)
+                {
+                    int targetIdx = key == Key.D9 ? _openTabs.Count - 1 : Math.Min(key - Key.D1, _openTabs.Count - 1);
+                    SwitchToTab(_openTabs[targetIdx]);
+                }
+                e.Handled = true;
+            }
             else if (ctrl && !shift && key == Key.W)
             {
                 var tab = _openTabs.FirstOrDefault(t => t.TabId == _currentTabId);
@@ -203,7 +214,7 @@ namespace LocalMediaBrowser
                 {
                     var tab = _openTabs.FirstOrDefault(t => t.TabId == _currentTabId);
                     if (tab != null) TxtUrl.Text = tab.Url;
-                    WebView.Focus();
+                    ActiveHost?.View.Focus();
                 }
                 e.Handled = true;
             }
@@ -221,6 +232,7 @@ namespace LocalMediaBrowser
 
         private async void InitializeBrowserAndDatabaseAsync()
         {
+            CoreWebView2Environment? env = null;
             try
             {
                 await _dbManager.InitializeAsync();
@@ -236,131 +248,36 @@ namespace LocalMediaBrowser
 
                 try
                 {
-                    _webViewEnv = await CoreWebView2Environment.CreateAsync(null, userDataFolder, options);
+                    env = await CoreWebView2Environment.CreateAsync(null, userDataFolder, options);
                 }
                 catch
                 {
                     _extensionsAvailable = false;
                     options.AreBrowserExtensionsEnabled = false;
-                    _webViewEnv = await CoreWebView2Environment.CreateAsync(null, userDataFolder, options);
-                }
-
-                if (_isPrivateWindow)
-                {
-                    try
-                    {
-                        var controllerOptions = _webViewEnv.CreateCoreWebView2ControllerOptions();
-                        controllerOptions.IsInPrivateModeEnabled = true;
-                        await WebView.EnsureCoreWebView2Async(_webViewEnv, controllerOptions);
-                    }
-                    catch
-                    {
-                        await WebView.EnsureCoreWebView2Async(_webViewEnv);
-                    }
-                }
-                else
-                {
-                    await WebView.EnsureCoreWebView2Async(_webViewEnv);
+                    env = await CoreWebView2Environment.CreateAsync(null, userDataFolder, options);
                 }
             }
             catch (Exception ex)
             {
+                env = null;
                 MessageBox.Show(
                     $"Không khởi tạo được WebView2: {ex.Message}\n\nHãy cài đặt/cập nhật Microsoft Edge WebView2 Runtime.",
                     "BN_Browse", MessageBoxButton.OK, MessageBoxImage.Error);
-                return;
             }
-
-            var core = WebView.CoreWebView2;
-
-            // Ảnh nền tùy chọn được phục vụ cục bộ qua host ảo (không dùng data: URI vì NavigateToString giới hạn 2MB).
-            try
+            finally
             {
-                Directory.CreateDirectory(AssetsDir);
-                core.SetVirtualHostNameToFolderMapping("bn.assets", AssetsDir, CoreWebView2HostResourceAccessKind.Allow);
+                // Mọi thẻ (kể cả thẻ tạo trước khi môi trường sẵn sàng) đều chờ tín hiệu này rồi mới khởi tạo WebView riêng.
+                _webViewEnv = env;
+                _envReady.TrySetResult(env);
             }
-            catch { }
-
-            // Báo cho GlassManager khi trang cuộn/đổi để lấy mẫu lại độ sáng nền (tạm dừng khi rảnh)
-            core.WebMessageReceived += (s, e) => GlassManager.Instance.Poke();
-            try { await core.AddScriptToExecuteOnDocumentCreatedAsync(GlassScrollProbe); } catch { }
-
-            AttachAdblock(core);
-            core.WebResourceResponseReceived += OnWebResourceResponseReceived;
-            core.NewWindowRequested += HandleNewWindowRequested;
-
-            try { await ApplyCosmeticShieldAsync(); } catch { }
-
-            core.NavigationStarting += (s, e) =>
-            {
-                _topLevelNavigationUri = e.Uri;
-
-                if (!e.Uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
-                {
-                    TxtUrl.Text = e.Uri;
-                    var activeTab = _openTabs.FirstOrDefault(t => t.TabId == _currentTabId);
-                    if (activeTab != null) activeTab.Url = e.Uri;
-                    if (!_isPrivateWindow) _browsingHistory.Add($"{DateTime.Now:HH:mm} - {e.Uri}");
-                    UpdateBookmarkIconState(e.Uri);
-                }
-
-                string newBaseUrl = e.Uri.Split('#')[0];
-                if (!string.Equals(_lastBasePageUrl, newBaseUrl, StringComparison.OrdinalIgnoreCase))
-                {
-                    _lastBasePageUrl = newBaseUrl;
-                    ClearCurrentTabMedia();
-                }
-            };
-
-            core.SourceChanged += (s, e) =>
-            {
-                if (e.IsNewDocument) return;
-                string src = core.Source ?? string.Empty;
-                if (src.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) return;
-
-                TxtUrl.Text = src;
-                var activeTab = _openTabs.FirstOrDefault(t => t.TabId == _currentTabId);
-                if (activeTab != null) activeTab.Url = src;
-                UpdateBookmarkIconState(src);
-
-                string pageKey = GetPageKey(src);
-                if (!string.Equals(_lastPageKey, pageKey, StringComparison.OrdinalIgnoreCase))
-                {
-                    _lastPageKey = pageKey;
-                    ClearCurrentTabMedia();
-                }
-            };
-
-            core.DocumentTitleChanged += (s, e) => UpdateActiveTabTitle(core);
-
-            core.NavigationCompleted += (s, e) =>
-            {
-                GlassManager.Instance.Poke();
-                UpdateActiveTabTitle(core);
-                _lastPageKey = GetPageKey(core.Source ?? string.Empty);
-                ScheduleActiveTabGeometryUpdate();
-            };
-
-            core.HistoryChanged += (s, e) => UpdateNavButtons();
-
-            NavigateToTarget("bn://newtab");
-        }
-
-        private void UpdateActiveTabTitle(CoreWebView2 core)
-        {
-            var activeTab = _openTabs.FirstOrDefault(t => t.TabId == _currentTabId);
-            if (activeTab == null) return;
-
-            if (activeTab.Url == "bn://newtab") { activeTab.Title = "Thẻ mới"; return; }
-            if (!string.IsNullOrWhiteSpace(core.DocumentTitle)) activeTab.Title = core.DocumentTitle;
         }
 
         private void UpdateNavButtons()
         {
-            BtnBack.Opacity = WebView.CanGoBack ? 1.0 : 0.4;
-            BtnForward.Opacity = WebView.CanGoForward ? 1.0 : 0.4;
+            var core = ActiveCore;
+            BtnBack.Opacity = core?.CanGoBack == true ? 1.0 : 0.4;
+            BtnForward.Opacity = core?.CanGoForward == true ? 1.0 : 0.4;
         }
-
         private static string GetPageKey(string url)
         {
             return Uri.TryCreate(url, UriKind.Absolute, out var uri)
@@ -406,52 +323,21 @@ namespace LocalMediaBrowser
             WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
         private void BtnCloseWindow_Click(object sender, RoutedEventArgs e) => Close();
 
-        private void CreateNewTab(string initialUrl, bool switchToTab)
-        {
-            int newId = _nextTabId++;
-            var tab = new BrowserTabItem
-            {
-                TabId = newId,
-                Title = initialUrl == "bn://newtab" ? "Thẻ mới" : initialUrl,
-                Url = initialUrl,
-                IsEntering = true
-            };
-
-            _tabMediaMap[newId] = new ObservableCollection<DetectedMediaItem>();
-            _tabDeduplicationSet[newId] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            _openTabs.Add(tab);
-
-            if (switchToTab) SwitchToTab(tab);
-            else ScheduleActiveTabGeometryUpdate();
-        }
-
-        private void SwitchToTab(BrowserTabItem targetTab)
-        {
-            if (targetTab.TabId == _currentTabId && targetTab.IsSelected) return;
-
-            foreach (var t in _openTabs) t.IsSelected = (t.TabId == targetTab.TabId);
-
-            _currentTabId = targetTab.TabId;
-            if (!_tabMediaMap.ContainsKey(_currentTabId))
-            {
-                _tabMediaMap[_currentTabId] = new ObservableCollection<DetectedMediaItem>();
-                _tabDeduplicationSet[_currentTabId] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            }
-
-            LstDetectedMedia.ItemsSource = _tabMediaMap[_currentTabId];
-            RefreshDynamicIslandState();
-            ScheduleActiveTabGeometryUpdate();
-            BringActiveTabIntoView();
-
-            TxtUrl.Text = targetTab.Url;
-            UpdateBookmarkIconState(targetTab.Url);
-            if (WebView.CoreWebView2 != null) NavigateToTarget(targetTab.Url);
-        }
+        // CreateNewTab / SwitchToTab / CloseTabInternal: xem MainWindow.Tabs.cs (mỗi thẻ một WebView2 riêng).
 
         private void TabItem_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
         {
             if (sender is FrameworkElement fe && fe.DataContext is BrowserTabItem tab) SwitchToTab(tab);
             e.Handled = true;   // không để sự kiện lan lên làm kéo / phóng to cửa sổ
+        }
+
+        private void TabItem_MouseDown(object sender, MouseButtonEventArgs e)
+        {
+            if (e.ChangedButton == MouseButton.Middle && sender is FrameworkElement fe && fe.DataContext is BrowserTabItem tab)
+            {
+                CloseTabInternal(tab);
+                e.Handled = true;
+            }
         }
 
         private void BtnNewTab_Click(object sender, RoutedEventArgs e)
@@ -490,34 +376,6 @@ namespace LocalMediaBrowser
             e.Handled = true;
         }
 
-        private void CloseTabInternal(BrowserTabItem tab)
-        {
-            if (tab.IsPinned || _removingTabs.Contains(tab)) return;
-
-            if (_openTabs.Count == 1)
-            {
-                CreateNewTab("bn://newtab", switchToTab: true);
-            }
-            else if (tab.IsSelected)
-            {
-                // Chọn thẻ lân cận trước: viên thuốc trượt sang nó trong lúc thẻ cũ co lại.
-                int idx = _openTabs.IndexOf(tab);
-                var next = idx + 1 < _openTabs.Count ? _openTabs[idx + 1] : _openTabs[idx - 1];
-                SwitchToTab(next);
-            }
-
-            _recentlyClosedTabs.Insert(0, tab);
-            while (_recentlyClosedTabs.Count > 15) _recentlyClosedTabs.RemoveAt(_recentlyClosedTabs.Count - 1);
-
-            AnimateTabRemoval(tab, () =>
-            {
-                _openTabs.Remove(tab);
-                _tabMediaMap.Remove(tab.TabId);
-                _tabDeduplicationSet.Remove(tab.TabId);
-                ScheduleActiveTabGeometryUpdate();
-            });
-        }
-
         private void BtnTabSearch_Click(object sender, RoutedEventArgs e)
         {
             TxtSearchTabInput.Text = string.Empty;
@@ -548,33 +406,18 @@ namespace LocalMediaBrowser
         {
             if (LstClosedTabsSearch.SelectedItem is BrowserTabItem closedTab)
             {
-                _recentlyClosedTabs.Remove(closedTab);
-                closedTab.IsEntering = true;
-                _openTabs.Add(closedTab);
                 _tabSearchSheet.Close();
-                SwitchToTab(closedTab);
+                ReopenClosedTab(closedTab);   // tạo lại WebView riêng và tải lại URL cuối cùng của thẻ
             }
         }
 
         // ════════════════════════ ĐIỀU HƯỚNG & CÔNG CỤ ════════════════════════
 
+        /// <summary>Điều hướng thẻ đang chọn (thanh địa chỉ, dấu trang...).</summary>
         private void NavigateToTarget(string rawInput)
         {
-            string raw = rawInput.Trim();
-            if (string.IsNullOrEmpty(raw)) return;
-
-            var activeTab = _openTabs.FirstOrDefault(t => t.TabId == _currentTabId);
-            if (activeTab != null) activeTab.Url = raw;
-
-            if (raw.Equals("bn://newtab", StringComparison.OrdinalIgnoreCase))
-            {
-                RenderNewTabPage();
-                return;
-            }
-
-            raw = NormalizeUserInput(raw);
-            TxtUrl.Text = raw;
-            WebView.CoreWebView2?.Navigate(raw);
+            var host = ActiveHost;
+            if (host != null) NavigateHost(host, rawInput);
         }
 
         private static string NormalizeUserInput(string raw)
@@ -618,48 +461,30 @@ namespace LocalMediaBrowser
 
         private async void BtnSpeedreader_Click(object sender, RoutedEventArgs e)
         {
-            if (WebView.CoreWebView2 == null) return;
-            await WebView.CoreWebView2.ExecuteScriptAsync(SpeedreaderScript);
+            var core = ActiveCore;
+            if (core == null) return;
+            await core.ExecuteScriptAsync(SpeedreaderScript);
             ShowIslandToast("Đã bật Chế độ đọc nhanh");
         }
 
         private async void BtnSplitView_Click(object sender, RoutedEventArgs e)
         {
-            bool enable = !_splitOpen;
-            SetSplitViewOpen(enable);
-
-            if (enable && !_splitViewInitialized && _webViewEnv != null)
-            {
-                _splitViewInitialized = true;
-                try
-                {
-                    await SplitWebView.EnsureCoreWebView2Async(_webViewEnv);
-                    var splitCore = SplitWebView.CoreWebView2;
-                    AttachAdblock(splitCore);
-                    splitCore.NewWindowRequested += HandleNewWindowRequested;
-                    await ApplyCosmeticShieldToCoreAsync(splitCore, isSplit: true);
-                    splitCore.Navigate(NormalizeUserInput(TxtSplitUrl.Text));
-                }
-                catch (Exception ex)
-                {
-                    _splitViewInitialized = false;
-                    ShowIslandToast($"Không mở được Split View: {ex.Message}", 3200);
-                }
-            }
+            if (!_splitOpen)
+                await OpenSplitViewAsync();
+            else
+                CloseSplitViewAndDispose(animate: true);
         }
 
         private void TxtSplitUrl_KeyDown(object sender, KeyEventArgs e)
         {
             if (e.Key != Key.Enter) return;
-            string url = TxtSplitUrl.Text.Trim();
-            if (string.IsNullOrEmpty(url)) return;
-            SplitWebView.CoreWebView2?.Navigate(NormalizeUserInput(url));
+            NavigateSplitView(TxtSplitUrl.Text);
         }
 
         private void BtnBookmarkPage_Click(object sender, RoutedEventArgs e)
         {
             string url = TxtUrl.Text.Trim();
-            string title = WebView.CoreWebView2?.DocumentTitle ?? "Trang đã lưu";
+            string title = ActiveCore?.DocumentTitle ?? "Trang đã lưu";
             if (string.IsNullOrEmpty(title)) title = "Trang đã lưu";
 
             var existing = _bookmarks.FirstOrDefault(b => b.Url.Equals(url, StringComparison.OrdinalIgnoreCase));
@@ -710,7 +535,9 @@ namespace LocalMediaBrowser
                 try
                 {
                     SetCustomNtpBackground(dlg.FileName);
-                    RenderNewTabPage();
+                    // Cập nhật mọi thẻ đang ở trang thẻ mới (mỗi thẻ có WebView riêng).
+                    foreach (var h in _tabHosts.Values.Where(h => h.Tab.Url == "bn://newtab").ToList())
+                        RenderNewTabPage(h);
                     ShowIslandToast("Đã cập nhật hình nền mới");
                 }
                 catch (Exception ex)
@@ -737,25 +564,30 @@ namespace LocalMediaBrowser
         private void BtnOpenDevTools_Click(object sender, RoutedEventArgs e)
         {
             _menuSheet.Close();
-            WebView.CoreWebView2?.OpenDevToolsWindow();
+            ActiveCore?.OpenDevToolsWindow();
         }
 
         private void BtnBack_Click(object sender, RoutedEventArgs e)
         {
             _backNudgeX.Impulse(-55.0, SpringParameters.Playful);
-            if (WebView.CanGoBack) WebView.GoBack();
+            var core = ActiveCore;
+            if (core?.CanGoBack == true) core.GoBack();
         }
 
         private void BtnForward_Click(object sender, RoutedEventArgs e)
         {
             _forwardNudgeX.Impulse(55.0, SpringParameters.Playful);
-            if (WebView.CanGoForward) WebView.GoForward();
+            var core = ActiveCore;
+            if (core?.CanGoForward == true) core.GoForward();
         }
 
         private void BtnReload_Click(object sender, RoutedEventArgs e)
         {
             _reloadAngle.SetTarget(_reloadAngle.Target + 360.0, SpringParameters.Smooth);
-            WebView.Reload();
+            var host = ActiveHost;
+            if (host?.Core == null) return;
+            if (host.Tab.Url == "bn://newtab") RenderNewTabPage(host);   // dựng lại để cập nhật số liệu chặn quảng cáo
+            else host.Core.Reload();
         }
 
         private void TxtUrl_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -772,7 +604,7 @@ namespace LocalMediaBrowser
         {
             if (e.Key != Key.Enter) return;
             NavigateToTarget(TxtUrl.Text);
-            WebView.Focus();
+            ActiveHost?.View.Focus();
         }
     }
 }

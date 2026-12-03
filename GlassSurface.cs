@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -59,6 +60,9 @@ namespace LocalMediaBrowser
         private Rect _lastViewbox;
         private bool _active;
         private readonly SpringScalar _glow;
+        private readonly Stopwatch _renderThrottle = Stopwatch.StartNew();
+        private long _lastRenderMs;
+        private const long MinFrameIntervalMs = 16;   // giới hạn tối đa ~60 FPS trên màn hình tần số quét cao
 
         public GlassSurface()
         {
@@ -77,16 +81,21 @@ namespace LocalMediaBrowser
             Loaded += (_, _) =>
             {
                 GlassManager.Instance.TierChanged += OnTierChanged;
+                GlassManager.Instance.SuspensionChanged += OnSuspensionChanged;
                 ApplyTier();
                 UpdateActive();
             };
             Unloaded += (_, _) =>
             {
                 GlassManager.Instance.TierChanged -= OnTierChanged;
+                GlassManager.Instance.SuspensionChanged -= OnSuspensionChanged;
                 SetActive(false);
             };
             IsVisibleChanged += (_, _) => UpdateActive();
-            SizeChanged += (_, _) => ApplyGeometry();
+            SizeChanged += (_, _) =>
+            {
+                if (!GlassManager.Instance.IsSuspended) ApplyGeometry();
+            };
 
             // "Sáng lên khi chạm": nhấn tăng độ phát sáng viền + điểm sáng, thả ra thì lò xo kéo về.
             PreviewMouseLeftButtonDown += (_, _) => _glow.SetTarget(1.0, SpringParameters.Snappy);
@@ -202,10 +211,24 @@ namespace LocalMediaBrowser
             catch { return false; }
         }
 
+        private void OnSuspensionChanged(bool suspended)
+        {
+            if (!suspended && _active)
+            {
+                _lastViewbox = Rect.Empty;
+                ApplyGeometry();
+            }
+        }
+
         private void OnRendering(object? sender, EventArgs e)
         {
             if (ActualWidth <= 0 || ActualHeight <= 0) return;
             var mgr = GlassManager.Instance;
+            if (mgr.IsSuspended) return;
+
+            long nowMs = _renderThrottle.ElapsedMilliseconds;
+            if (nowMs - _lastRenderMs < MinFrameIntervalMs) return;
+            _lastRenderMs = nowMs;
 
             // Cập nhật màu lớp đặc / tint theo chế độ sáng-tối đã làm mượt
             if (_solid.Visibility == Visibility.Visible)
@@ -231,7 +254,11 @@ namespace LocalMediaBrowser
             var src = mgr.BackdropSource;
             if (src == null || src.ActualWidth <= 0) return;
 
-            if (!ReferenceEquals(_brush.Visual, src)) _brush.Visual = src;
+            if (!ReferenceEquals(_brush.Visual, src))
+            {
+                _brush.Visual = src;
+                _lastViewbox = Rect.Empty;
+            }
 
             Rect r;
             try { r = _lens.TransformToVisual(src).TransformBounds(new Rect(0, 0, _lens.ActualWidth, _lens.ActualHeight)); }

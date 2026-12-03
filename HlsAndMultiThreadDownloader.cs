@@ -1,5 +1,7 @@
-﻿using System;
+﻿#nullable enable
+using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -10,6 +12,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Xml.Linq;
 
 namespace LocalMediaBrowser
 {
@@ -17,6 +20,8 @@ namespace LocalMediaBrowser
     {
         public string Label { get; set; } = "Mặc định (Gốc)";
         public string StreamUrl { get; set; } = string.Empty;
+        public string? AudioStreamUrl { get; set; }
+        public int Height { get; set; }
         public long Bandwidth { get; set; }
     }
 
@@ -28,12 +33,14 @@ namespace LocalMediaBrowser
         private const int MaxConcurrentThreads = 8;
         private const int MaxRetries = 3;
 
-        // Các header không được gửi lại: Range (sẽ làm bộ tải chỉ nhận một mẩu),
-        // Accept-Encoding (HttpClient tự xử lý), và các header kết nối.
         private static readonly HashSet<string> SkippedRequestHeaders = new(StringComparer.OrdinalIgnoreCase)
         {
             "Range", "Host", "Content-Length", "Accept-Encoding", "Connection", "Transfer-Encoding", "Expect"
         };
+
+        private static readonly Regex YtDlpProgressRegex = new(
+            @"\[download\]\s+(?<pct>\d+(?:\.\d+)?)%(?:\s+of\s+~?(?<size>\S+))?(?:\s+at\s+(?<speed>\S+))?",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         public HlsAndMultiThreadDownloader(DatabaseManager db, MediaProcessor mediaProcessor)
         {
@@ -45,6 +52,17 @@ namespace LocalMediaBrowser
                 UseCookies = false
             };
             _httpClient = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(15) };
+        }
+
+        public string ResolveYtDlpPath()
+        {
+            string bundled = Path.Combine(_mediaProcessor.ToolsDirectory, "yt-dlp.exe");
+            if (File.Exists(bundled)) return bundled;
+
+            string localAppData = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "BN_Browse", "Tools", "yt-dlp.exe");
+            return localAppData;
         }
 
         private HttpRequestMessage CreateRequest(HttpMethod method, string url, Dictionary<string, string> headers)
@@ -65,7 +83,6 @@ namespace LocalMediaBrowser
             if (ct.IsCancellationRequested) return false;
             if (ex is HttpRequestException hre)
             {
-                // Lỗi 4xx (trừ 408/429) thường là link hết hạn -> không thử lại vô ích.
                 return hre.StatusCode is null
                     || (int)hre.StatusCode >= 500
                     || hre.StatusCode == HttpStatusCode.RequestTimeout
@@ -91,6 +108,7 @@ namespace LocalMediaBrowser
 
         private static void EnsureEndList(string localPlaylistPath)
         {
+            if (!File.Exists(localPlaylistPath)) return;
             string text = File.ReadAllText(localPlaylistPath);
             if (!text.Contains("#EXT-X-ENDLIST"))
                 File.AppendAllText(localPlaylistPath, "#EXT-X-ENDLIST" + Environment.NewLine);
@@ -98,6 +116,7 @@ namespace LocalMediaBrowser
 
         private static double SumExtInf(string localPlaylistPath)
         {
+            if (!File.Exists(localPlaylistPath)) return 0;
             double total = 0;
             foreach (var raw in File.ReadLines(localPlaylistPath))
             {
@@ -120,7 +139,6 @@ namespace LocalMediaBrowser
             return ".ts";
         }
 
-        // Tải một tệp về đĩa. Ghi xong mới đặt tên cuối cùng nên không bao giờ để lại tệp dở dang.
         private async Task<long> DownloadToFileAsync(
             string url, Dictionary<string, string> headers, string destPath, RangeHeaderValue? range, CancellationToken ct)
         {
@@ -145,7 +163,7 @@ namespace LocalMediaBrowser
             }, ct);
         }
 
-        // ════════════════════════ PHÂN TÍCH CHẤT LƯỢNG ════════════════════════
+        // ════════════════════════ PHÂN TÍCH MASTER M3U8 & MPEG-DASH MPD ════════════════════════
 
         public async Task<List<VideoQualityOption>> ParseHlsQualitiesAsync(string m3u8Url, Dictionary<string, string> headers)
         {
@@ -158,29 +176,59 @@ namespace LocalMediaBrowser
 
                 string content = await resp.Content.ReadAsStringAsync();
                 var baseUri = new Uri(m3u8Url);
+                var lines = content.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                                   .Select(l => l.Trim()).ToArray();
 
-                if (content.Contains("#EXT-X-STREAM-INF"))
+                // Gom các nhóm âm thanh rời (#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="...",URI="...")
+                var audioByGroup = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var line in lines)
                 {
-                    var lines = content.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                    if (!line.StartsWith("#EXT-X-MEDIA:", StringComparison.OrdinalIgnoreCase) ||
+                        !line.Contains("TYPE=AUDIO", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var grpMatch = Regex.Match(line, "GROUP-ID=\"([^\"]+)\"", RegexOptions.IgnoreCase);
+                    var uriMatch = Regex.Match(line, "URI=\"([^\"]+)\"", RegexOptions.IgnoreCase);
+                    if (!grpMatch.Success || !uriMatch.Success) continue;
+
+                    string grp = grpMatch.Groups[1].Value;
+                    string fullAudioUrl = new Uri(baseUri, uriMatch.Groups[1].Value).ToString();
+                    if (!audioByGroup.ContainsKey(grp) || line.Contains("DEFAULT=YES", StringComparison.OrdinalIgnoreCase))
+                        audioByGroup[grp] = fullAudioUrl;
+                }
+
+                if (content.Contains("#EXT-X-STREAM-INF", StringComparison.OrdinalIgnoreCase))
+                {
                     for (int i = 0; i < lines.Length; i++)
                     {
-                        if (!lines[i].StartsWith("#EXT-X-STREAM-INF")) continue;
+                        if (!lines[i].StartsWith("#EXT-X-STREAM-INF", StringComparison.OrdinalIgnoreCase)) continue;
 
                         string infoLine = lines[i];
-                        string nextUrlLine = (i + 1 < lines.Length) ? lines[i + 1].Trim() : string.Empty;
+                        string nextUrlLine = (i + 1 < lines.Length) ? lines[i + 1] : string.Empty;
                         if (string.IsNullOrEmpty(nextUrlLine) || nextUrlLine.StartsWith("#")) continue;
 
                         string resolution = "Tự động";
-                        var resMatch = Regex.Match(infoLine, @"RESOLUTION=(\d+x\d+)");
+                        int height = 0;
+                        var resMatch = Regex.Match(infoLine, @"RESOLUTION=(\d+)x(\d+)", RegexOptions.IgnoreCase);
                         if (resMatch.Success)
                         {
-                            string[] dims = resMatch.Groups[1].Value.Split('x');
-                            resolution = dims.Length == 2 ? $"{dims[1]}p ({resMatch.Groups[1].Value})" : resMatch.Groups[1].Value;
+                            int w = int.TryParse(resMatch.Groups[1].Value, out var wv) ? wv : 0;
+                            height = int.TryParse(resMatch.Groups[2].Value, out var hv) ? hv : 0;
+                            int labelP = height > 0 ? Math.Min(w > 0 ? w : height, height) : 0;
+                            if (height >= w && w > 0) labelP = w; // video dọc (Shorts/Reels 1080x1920 -> 1080p)
+                            else labelP = height;
+                            resolution = $"{labelP}p ({w}x{height})";
+                            height = labelP;
                         }
 
                         long bandwidth = 0;
-                        var bwMatch = Regex.Match(infoLine, @"BANDWIDTH=(\d+)");
+                        var bwMatch = Regex.Match(infoLine, @"BANDWIDTH=(\d+)", RegexOptions.IgnoreCase);
                         if (bwMatch.Success) long.TryParse(bwMatch.Groups[1].Value, out bandwidth);
+
+                        string? audioUrl = null;
+                        var audMatch = Regex.Match(infoLine, "AUDIO=\"([^\"]+)\"", RegexOptions.IgnoreCase);
+                        if (audMatch.Success && audioByGroup.TryGetValue(audMatch.Groups[1].Value, out var mappedAudio))
+                            audioUrl = mappedAudio;
 
                         string fullStreamUrl = new Uri(baseUri, nextUrlLine).ToString();
                         string estSizeMb = bandwidth > 0 ? $"~{(bandwidth / 8.0 / 1024 / 1024 * 60):F1} MB/phút" : "";
@@ -189,6 +237,8 @@ namespace LocalMediaBrowser
                         {
                             Label = $"{resolution} {estSizeMb}".Trim(),
                             StreamUrl = fullStreamUrl,
+                            AudioStreamUrl = audioUrl,
+                            Height = height,
                             Bandwidth = bandwidth
                         });
                     }
@@ -204,10 +254,70 @@ namespace LocalMediaBrowser
                 options.Add(new VideoQualityOption { Label = "Mặc định", StreamUrl = m3u8Url });
             }
 
-            return options.OrderByDescending(o => o.Bandwidth).ToList();
+            return options
+                .GroupBy(o => $"{o.Height}|{o.StreamUrl}")
+                .Select(g => g.OrderByDescending(x => x.Bandwidth).First())
+                .OrderByDescending(o => o.Height)
+                .ThenByDescending(o => o.Bandwidth)
+                .ToList();
         }
 
-        // ════════════════════════ ĐIỀU PHỐI ════════════════════════
+        /// <summary>Phân tích MPEG-DASH (.mpd) để trích xuất danh sách độ phân giải &amp; băng thông từ các thẻ Representation.</summary>
+        public async Task<List<VideoQualityOption>> ParseMpdQualitiesAsync(string mpdUrl, Dictionary<string, string> headers)
+        {
+            var options = new List<VideoQualityOption>();
+            try
+            {
+                using var req = CreateRequest(HttpMethod.Get, mpdUrl, headers);
+                using var resp = await _httpClient.SendAsync(req);
+                if (!resp.IsSuccessStatusCode) return options;
+
+                string xmlText = await resp.Content.ReadAsStringAsync();
+                var doc = XDocument.Parse(xmlText);
+
+                foreach (var rep in doc.Descendants().Where(e => e.Name.LocalName.Equals("Representation", StringComparison.OrdinalIgnoreCase)))
+                {
+                    var adapt = rep.Ancestors().FirstOrDefault(a => a.Name.LocalName.Equals("AdaptationSet", StringComparison.OrdinalIgnoreCase));
+                    string mime = (string?)rep.Attribute("mimeType") ?? (string?)adapt?.Attribute("mimeType") ?? string.Empty;
+                    string contentType = (string?)adapt?.Attribute("contentType") ?? string.Empty;
+
+                    int width = int.TryParse((string?)rep.Attribute("width") ?? (string?)adapt?.Attribute("width"), out var w) ? w : 0;
+                    int height = int.TryParse((string?)rep.Attribute("height") ?? (string?)adapt?.Attribute("height"), out var h) ? h : 0;
+                    long bw = long.TryParse((string?)rep.Attribute("bandwidth"), out var b) ? b : 0;
+
+                    bool isVideo = mime.StartsWith("video/", StringComparison.OrdinalIgnoreCase) ||
+                                   contentType.Equals("video", StringComparison.OrdinalIgnoreCase) ||
+                                   height > 0;
+                    if (!isVideo || height <= 0) continue;
+
+                    int normP = (width > 0 && height > width) ? width : height;
+                    string estSizeMb = bw > 0 ? $"~{(bw / 8.0 / 1024 / 1024 * 60):F1} MB/phút" : "";
+
+                    options.Add(new VideoQualityOption
+                    {
+                        Label = $"{normP}p ({width}x{height}) {estSizeMb}".Trim(),
+                        StreamUrl = mpdUrl,
+                        Height = normP,
+                        Bandwidth = bw
+                    });
+                }
+            }
+            catch { }
+
+            if (options.Count == 0)
+            {
+                options.Add(new VideoQualityOption { Label = "DASH • Tự động ghép luồng tối ưu", StreamUrl = mpdUrl });
+                return options;
+            }
+
+            return options
+                .GroupBy(o => o.Height)
+                .Select(g => g.OrderByDescending(x => x.Bandwidth).First())
+                .OrderByDescending(o => o.Height)
+                .ToList();
+        }
+
+        // ════════════════════════ ĐIỀU PHỐI 3 TẦNG TẢI XUỐNG ════════════════════════
 
         public async Task StartOrResumeDownloadAsync(
             DownloadTaskRecord task,
@@ -220,28 +330,252 @@ namespace LocalMediaBrowser
 
             try
             {
-                if (task.IsHls)
+                if (task.UseYtDlp || task.IsMpd)
+                {
+                    await ProcessYtDlpDownloadAsync(task, progress, ct);
+                }
+                else if (task.IsHls)
+                {
                     await ProcessHlsDownloadAsync(task, progress, ct);
+                }
                 else
+                {
                     await ProcessDirectMp4DownloadAsync(task, progress, ct);
+                }
             }
             catch (OperationCanceledException)
             {
                 await _db.UpdateTaskStatusAsync(task.TaskId, DownloadStatus.PAUSED);
                 progress.Report((0, "Đã tạm dừng"));
+                throw;
             }
             catch (Exception ex)
             {
                 await _db.UpdateTaskStatusAsync(task.TaskId, DownloadStatus.FAILED);
                 progress.Report((0, $"Lỗi: {ex.Message}"));
+                throw;
+            }
+            finally
+            {
+                // Luôn xoá tệp cookie tạm trên đĩa sau khi phiên yt-dlp kết thúc hoặc tạm dừng
+                if (!string.IsNullOrEmpty(task.CookiesFilePath) && File.Exists(task.CookiesFilePath))
+                {
+                    try { File.Delete(task.CookiesFilePath); } catch { }
+                }
             }
         }
 
-        // ════════════════════════ HLS ════════════════════════
+        // ════════════════════════ TẦNG (C): YT-DLP + COOKIE + FFMPEG MUXING ════════════════════════
 
-        // Nếu link là playlist chính (master), chọn biến thể có băng thông cao nhất rồi tải playlist con.
+        private async Task<string> EnsureYtDlpBinaryAsync(IProgress<(double percentage, string statusText)> progress, CancellationToken ct)
+        {
+            string path = ResolveYtDlpPath();
+            if (File.Exists(path)) return path;
+
+            progress.Report((1, "Đang tải công cụ yt-dlp.exe lần đầu..."));
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            string tmp = path + ".tmp";
+
+            using var resp = await _httpClient.GetAsync(
+                "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+                HttpCompletionOption.ResponseHeadersRead, ct);
+            resp.EnsureSuccessStatusCode();
+
+            await using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                await resp.Content.CopyToAsync(fs, ct);
+            }
+
+            File.Move(tmp, path, overwrite: true);
+            return path;
+        }
+
+        private static string BuildYtDlpFormatArguments(DownloadQualitySelection q)
+        {
+            switch (q.Tier)
+            {
+                case DownloadQualityTier.HighVideo:
+                {
+                    int maxH = q.MaxHeight > 0 ? q.MaxHeight : 2160;
+                    // Ưu tiên ghép luồng video độ phân giải cao (1080p/2K/4K) + luồng âm thanh tốt nhất qua FFmpeg
+                    string fmt = $"bestvideo[height<={maxH}]+bestaudio/best[height<={maxH}]/bestvideo+bestaudio/best";
+                    return $"-f \"{fmt}\" --merge-output-format mp4";
+                }
+
+                case DownloadQualityTier.LowVideo:
+                {
+                    int maxH = q.MaxHeight > 0 ? q.MaxHeight : 720;
+                    string fmt = $"bestvideo[height<={maxH}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={maxH}]+bestaudio/best[height<={maxH}]/worstvideo+bestaudio/worst";
+                    return $"-f \"{fmt}\" --merge-output-format mp4";
+                }
+
+                case DownloadQualityTier.HighAudio:
+                {
+                    string af = string.Equals(q.AudioFormat, "m4a", StringComparison.OrdinalIgnoreCase) ? "m4a" : "mp3";
+                    int br = q.AudioBitrateKbps > 0 ? q.AudioBitrateKbps : (af == "m4a" ? 256 : 320);
+                    return $"-f \"bestaudio/best\" -x --audio-format {af} --audio-quality {br}K";
+                }
+
+                case DownloadQualityTier.LowAudio:
+                {
+                    string af = string.Equals(q.AudioFormat, "m4a", StringComparison.OrdinalIgnoreCase) ? "m4a" : "mp3";
+                    int br = q.AudioBitrateKbps > 0 ? q.AudioBitrateKbps : (af == "m4a" ? 64 : 128);
+                    return $"-f \"worstaudio[abr>=48]/bestaudio/best\" -x --audio-format {af} --audio-quality {br}K";
+                }
+
+                default:
+                    return "-f \"bestvideo+bestaudio/best\" --merge-output-format mp4";
+            }
+        }
+
+        private async Task ProcessYtDlpDownloadAsync(
+            DownloadTaskRecord task,
+            IProgress<(double percentage, string statusText)> progress,
+            CancellationToken ct)
+        {
+            string ytDlpPath = await EnsureYtDlpBinaryAsync(progress, ct);
+            if (!File.Exists(_mediaProcessor.FfmpegPath))
+                throw new FileNotFoundException($"Không tìm thấy ffmpeg.exe tại: {_mediaProcessor.FfmpegPath}");
+
+            Directory.CreateDirectory(task.TempDir);
+            string outTemplate = Path.Combine(task.TempDir, "ytdlp_media.%(ext)s");
+            string formatArgs = BuildYtDlpFormatArguments(task.Quality);
+
+            var argBuilder = new StringBuilder();
+            argBuilder.Append("--no-playlist --newline --continue --concurrent-fragments 6 --no-warnings ");
+            argBuilder.Append($"--ffmpeg-location \"{_mediaProcessor.ToolsDirectory}\" ");
+            argBuilder.Append(formatArgs).Append(' ');
+
+            if (!string.IsNullOrEmpty(task.CookiesFilePath) && File.Exists(task.CookiesFilePath))
+                argBuilder.Append($"--cookies \"{task.CookiesFilePath}\" ");
+
+            if (task.Headers.TryGetValue("User-Agent", out var ua) && !string.IsNullOrWhiteSpace(ua))
+                argBuilder.Append($"--user-agent \"{ua.Replace("\"", "")}\" ");
+
+            if (task.Headers.TryGetValue("Referer", out var referer) && !string.IsNullOrWhiteSpace(referer))
+                argBuilder.Append($"--referer \"{referer.Replace("\"", "")}\" ");
+
+            argBuilder.Append($"-o \"{outTemplate}\" ");
+            argBuilder.Append($"\"{task.Url}\"");
+
+            progress.Report((2, "Đang phân tích luồng video bằng yt-dlp..."));
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = ytDlpPath,
+                Arguments = argBuilder.ToString(),
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+
+            using var proc = new Process { StartInfo = psi };
+            var stderrLines = new List<string>();
+            int streamStage = 0;
+
+            proc.Start();
+
+            using var cancelReg = ct.Register(() =>
+            {
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+            });
+
+            var stdoutTask = Task.Run(async () =>
+            {
+                string? line;
+                while ((line = await proc.StandardOutput.ReadLineAsync()) != null)
+                {
+                    if (line.Contains("[Destination]", StringComparison.OrdinalIgnoreCase))
+                    {
+                        streamStage++;
+                    }
+                    else if (line.StartsWith("[Merger]", StringComparison.OrdinalIgnoreCase) ||
+                             line.StartsWith("[ExtractAudio]", StringComparison.OrdinalIgnoreCase) ||
+                             line.StartsWith("[Fixup", StringComparison.OrdinalIgnoreCase))
+                    {
+                        progress.Report((98.5, task.Quality.IsAudioOnly
+                            ? "Đang trích xuất âm thanh bằng FFmpeg..."
+                            : "Đang ghép luồng Video + Audio bằng FFmpeg..."));
+                        continue;
+                    }
+
+                    var m = YtDlpProgressRegex.Match(line);
+                    if (m.Success && double.TryParse(m.Groups["pct"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var pct))
+                    {
+                        string speed = m.Groups["speed"].Success ? $" • {m.Groups["speed"].Value}" : string.Empty;
+                        double overall = task.Quality.IsAudioOnly
+                            ? pct * 0.96
+                            : (streamStage <= 1 ? pct * 0.82 : 82.0 + pct * 0.16);
+                        string stageLabel = !task.Quality.IsAudioOnly && streamStage >= 2 ? "Tải luồng Audio" : "Đang tải";
+                        progress.Report((Math.Clamp(overall, 1, 98), $"{stageLabel} {pct:F1}%{speed}"));
+                    }
+                }
+            }, CancellationToken.None);
+
+            var stderrTask = Task.Run(async () =>
+            {
+                string? errLine;
+                while ((errLine = await proc.StandardError.ReadLineAsync()) != null)
+                {
+                    if (!string.IsNullOrWhiteSpace(errLine))
+                    {
+                        lock (stderrLines)
+                        {
+                            stderrLines.Add(errLine);
+                            if (stderrLines.Count > 12) stderrLines.RemoveAt(0);
+                        }
+                    }
+                }
+            }, CancellationToken.None);
+
+            await proc.WaitForExitAsync(ct);
+            await Task.WhenAll(stdoutTask, stderrTask);
+            ct.ThrowIfCancellationRequested();
+
+            if (proc.ExitCode != 0)
+            {
+                string errMsg;
+                lock (stderrLines) errMsg = string.Join(" | ", stderrLines);
+                MediaProcessor.Log($"[yt-dlp lỗi] URL={task.Url} | {errMsg}");
+                throw new Exception(string.IsNullOrWhiteSpace(errMsg) ? "yt-dlp không tải được video này." : errMsg);
+            }
+
+            // Tìm tệp đầu ra hoàn chỉnh (bỏ qua .part, .ytdl, cookies.txt)
+            var producedFile = Directory.EnumerateFiles(task.TempDir, "ytdlp_media.*")
+                .Where(f => !f.EndsWith(".part", StringComparison.OrdinalIgnoreCase) &&
+                            !f.EndsWith(".ytdl", StringComparison.OrdinalIgnoreCase) &&
+                            !f.EndsWith(".temp", StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(f => new FileInfo(f).Length)
+                .FirstOrDefault();
+
+            if (producedFile == null || new FileInfo(producedFile).Length == 0)
+                throw new IOException("Không tìm thấy tệp đầu ra sau khi yt-dlp xử lý.");
+
+            string finalOutPath = task.OutputPath;
+            string actualExt = Path.GetExtension(producedFile);
+            if (!string.IsNullOrEmpty(actualExt) &&
+                !string.Equals(Path.GetExtension(finalOutPath), actualExt, StringComparison.OrdinalIgnoreCase))
+            {
+                finalOutPath = Path.ChangeExtension(finalOutPath, actualExt);
+                task.OutputPath = finalOutPath;
+            }
+
+            string? outDir = Path.GetDirectoryName(finalOutPath);
+            if (!string.IsNullOrEmpty(outDir)) Directory.CreateDirectory(outDir);
+            if (File.Exists(finalOutPath)) File.Delete(finalOutPath);
+            File.Move(producedFile, finalOutPath);
+
+            try { Directory.Delete(task.TempDir, recursive: true); } catch { }
+            await FinishAsync(task, true, progress);
+        }
+
+        // ════════════════════════ TẦNG (B): HLS ĐA LUỒNG + GHÉP AUDIO RỜI ════════════════════════
+
         private async Task<(string url, string text)> FetchMediaPlaylistAsync(
-            string url, Dictionary<string, string> headers, CancellationToken ct)
+            string url, Dictionary<string, string> headers, int preferredMaxHeight, CancellationToken ct)
         {
             for (int depth = 0; depth < 3; depth++)
             {
@@ -261,8 +595,7 @@ namespace LocalMediaBrowser
                 var lines = text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
                                 .Select(l => l.Trim()).ToArray();
 
-                string? best = null;
-                long bestBw = -1;
+                var candidates = new List<(string streamUrl, int height, long bw)>();
                 for (int i = 0; i < lines.Length; i++)
                 {
                     if (!lines[i].StartsWith("#EXT-X-STREAM-INF", StringComparison.Ordinal)) continue;
@@ -272,23 +605,42 @@ namespace LocalMediaBrowser
                     var m = Regex.Match(lines[i], @"BANDWIDTH=(\d+)");
                     if (m.Success) long.TryParse(m.Groups[1].Value, out bw);
 
-                    if (bw > bestBw)
+                    int h = 0;
+                    var rm = Regex.Match(lines[i], @"RESOLUTION=(\d+)x(\d+)");
+                    if (rm.Success)
                     {
-                        bestBw = bw;
-                        best = new Uri(baseUri, lines[i + 1]).ToString();
+                        int wv = int.TryParse(rm.Groups[1].Value, out var x) ? x : 0;
+                        int hv = int.TryParse(rm.Groups[2].Value, out var y) ? y : 0;
+                        h = (wv > 0 && hv > wv) ? wv : hv;
                     }
+
+                    candidates.Add((new Uri(baseUri, lines[i + 1]).ToString(), h, bw));
                 }
 
-                if (best == null) return (url, text);
-                url = best;
+                if (candidates.Count == 0) return (url, text);
+
+                string chosen;
+                if (preferredMaxHeight > 0)
+                {
+                    var underCap = candidates.Where(c => c.height == 0 || c.height <= preferredMaxHeight)
+                                             .OrderByDescending(c => c.height)
+                                             .ThenByDescending(c => c.bw)
+                                             .FirstOrDefault();
+                    chosen = underCap.streamUrl ?? candidates.OrderBy(c => c.height).ThenBy(c => c.bw).First().streamUrl;
+                }
+                else
+                {
+                    chosen = candidates.OrderByDescending(c => c.bw).First().streamUrl;
+                }
+
+                url = chosen;
             }
 
             throw new Exception("Playlist lồng nhau quá sâu, không xử lý được.");
         }
 
-        // Viết playlist cục bộ: tải khoá AES, init map (fMP4) và từng mảnh về thư mục tạm.
         private async Task<(string localText, List<DownloadSegmentRecord> segments)> BuildLocalPlaylistAsync(
-            DownloadTaskRecord task, string mediaUrl, string playlistText, CancellationToken ct)
+            DownloadTaskRecord task, string mediaUrl, string playlistText, string prefix, CancellationToken ct)
         {
             var baseUri = new Uri(mediaUrl);
             var sb = new StringBuilder();
@@ -317,7 +669,7 @@ namespace LocalMediaBrowser
                         string keyUrl = new Uri(baseUri, m.Groups[1].Value).ToString();
                         if (!keyFiles.TryGetValue(keyUrl, out var localKey))
                         {
-                            localKey = Path.Combine(task.TempDir, $"key_{keyIndex++}.key");
+                            localKey = Path.Combine(task.TempDir, $"{prefix}key_{keyIndex++}.key");
                             await DownloadToFileAsync(keyUrl, task.Headers, localKey, null, ct);
                             keyFiles[keyUrl] = localKey;
                         }
@@ -325,7 +677,7 @@ namespace LocalMediaBrowser
                     }
                     else if (!line.Contains("METHOD=NONE") && !line.Contains("METHOD=AES-128"))
                     {
-                        unsupportedKeyCount++; // SAMPLE-AES... không giải mã được
+                        unsupportedKeyCount++;
                     }
                     sb.AppendLine(line);
                     continue;
@@ -339,7 +691,7 @@ namespace LocalMediaBrowser
                         string mapUrl = new Uri(baseUri, m.Groups[1].Value).ToString();
                         if (!mapFiles.TryGetValue(mapUrl, out var localMap))
                         {
-                            localMap = Path.Combine(task.TempDir, $"init_{mapIndex++}.mp4");
+                            localMap = Path.Combine(task.TempDir, $"{prefix}init_{mapIndex++}.mp4");
                             await DownloadToFileAsync(mapUrl, task.Headers, localMap, null, ct);
                             mapFiles[mapUrl] = localMap;
                         }
@@ -356,7 +708,7 @@ namespace LocalMediaBrowser
                         pendingLen = len;
                     if (parts.Length > 1 && long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var off))
                         pendingOffset = off;
-                    continue; // không giữ dòng này: mảnh đã được tách thành tệp riêng
+                    continue;
                 }
 
                 if (line.StartsWith("#"))
@@ -365,9 +717,8 @@ namespace LocalMediaBrowser
                     continue;
                 }
 
-                // Dòng là URL của một mảnh
                 string segUrl = new Uri(baseUri, line).ToString();
-                string segPath = Path.Combine(task.TempDir, $"seg_{segIndex:D5}{GetSegmentExtension(segUrl)}");
+                string segPath = Path.Combine(task.TempDir, $"{prefix}seg_{segIndex:D5}{GetSegmentExtension(segUrl)}");
 
                 var seg = new DownloadSegmentRecord
                 {
@@ -378,13 +729,9 @@ namespace LocalMediaBrowser
                     IsCompleted = false
                 };
 
-                // Quy ước: EndByte > 0 nghĩa là mảnh cần tải theo khoảng byte [StartByte, EndByte].
                 if (pendingLen.HasValue)
                 {
-                    long start;
-                    if (pendingOffset.HasValue) start = pendingOffset.Value;
-                    else start = nextOffsetByUrl.TryGetValue(segUrl, out var nx) ? nx : 0;
-
+                    long start = pendingOffset ?? (nextOffsetByUrl.TryGetValue(segUrl, out var nx) ? nx : 0);
                     seg.StartByte = start;
                     seg.EndByte = start + pendingLen.Value - 1;
                     nextOffsetByUrl[segUrl] = start + pendingLen.Value;
@@ -398,44 +745,30 @@ namespace LocalMediaBrowser
             }
 
             if (segments.Count == 0)
-                throw new Exception("Playlist không có mảnh video nào.");
+                throw new Exception("Playlist không có mảnh media nào.");
 
             if (unsupportedKeyCount > 0)
                 throw new Exception("Video dùng kiểu mã hoá (SAMPLE-AES) chưa được hỗ trợ.");
 
-            // Đánh dấu playlist là VOD đầy đủ, tránh ffmpeg coi là live và chỉ đọc vài mảnh cuối.
             if (!sb.ToString().Contains("#EXT-X-ENDLIST"))
                 sb.AppendLine("#EXT-X-ENDLIST");
 
             return (sb.ToString(), segments);
         }
 
-        private async Task ProcessHlsDownloadAsync(
+        private async Task DownloadHlsSegmentListAsync(
             DownloadTaskRecord task,
+            List<DownloadSegmentRecord> segments,
+            bool persistProgressInDb,
             IProgress<(double percentage, string statusText)> progress,
+            double pctStart,
+            double pctSpan,
+            string label,
             CancellationToken ct)
         {
-            string localM3u8Path = Path.Combine(task.TempDir, "index_local.m3u8");
-            var existingSegments = await _db.GetSegmentsByTaskAsync(task.TaskId);
-
-            if (existingSegments.Count == 0)
-            {
-                var (mediaUrl, text) = await FetchMediaPlaylistAsync(task.Url, task.Headers, ct);
-                var (localText, newSegments) = await BuildLocalPlaylistAsync(task, mediaUrl, text, ct);
-
-                await File.WriteAllTextAsync(localM3u8Path, localText, ct);
-                await _db.InsertSegmentsBatchAsync(newSegments);
-                existingSegments = newSegments;
-            }
-            else
-            {
-                // Tiếp tục từ lần trước: playlist cũ có thể chưa có ENDLIST.
-                EnsureEndList(localM3u8Path);
-            }
-
-            int totalSegments = existingSegments.Count;
-            int completedCount = existingSegments.Count(s => s.IsCompleted && File.Exists(s.LocalFilePath));
-            var pending = existingSegments.Where(s => !(s.IsCompleted && File.Exists(s.LocalFilePath))).ToList();
+            int totalSegments = segments.Count;
+            int completedCount = segments.Count(s => s.IsCompleted && File.Exists(s.LocalFilePath));
+            var pending = segments.Where(s => !(s.IsCompleted && File.Exists(s.LocalFilePath))).ToList();
 
             using var semaphore = new SemaphoreSlim(MaxConcurrentThreads);
 
@@ -449,11 +782,12 @@ namespace LocalMediaBrowser
                         : null;
 
                     long bytes = await DownloadToFileAsync(seg.SegmentUrl, task.Headers, seg.LocalFilePath, range, ct);
-                    await _db.UpdateSegmentProgressAsync(task.TaskId, seg.SegmentIndex, bytes, true);
+                    if (persistProgressInDb)
+                        await _db.UpdateSegmentProgressAsync(task.TaskId, seg.SegmentIndex, bytes, true);
 
                     int done = Interlocked.Increment(ref completedCount);
-                    double pct = (double)done / totalSegments * 98.0;
-                    progress.Report((pct, $"Đang tải HLS ({done}/{totalSegments} mảnh)..."));
+                    double pct = pctStart + (double)done / totalSegments * pctSpan;
+                    progress.Report((pct, $"{label} ({done}/{totalSegments} mảnh)..."));
                 }
                 finally
                 {
@@ -463,23 +797,92 @@ namespace LocalMediaBrowser
 
             await Task.WhenAll(downloadTasks);
 
-            foreach (var seg in existingSegments)
+            foreach (var seg in segments)
             {
                 if (!File.Exists(seg.LocalFilePath) || new FileInfo(seg.LocalFilePath).Length == 0)
-                    throw new IOException($"Thiếu mảnh video {seg.SegmentIndex} sau khi tải.");
+                    throw new IOException($"Thiếu mảnh media {seg.SegmentIndex} sau khi tải.");
+            }
+        }
+
+        private async Task ProcessHlsDownloadAsync(
+            DownloadTaskRecord task,
+            IProgress<(double percentage, string statusText)> progress,
+            CancellationToken ct)
+        {
+            // Nếu chỉ cần tải âm thanh và luồng HLS có sẵn kênh âm thanh rời -> chỉ tải luồng âm thanh để cực nhanh!
+            bool audioOnlyWithSeparateTrack = task.Quality.IsAudioOnly && !string.IsNullOrEmpty(task.SecondaryAudioUrl);
+            string primaryPlaylistUrl = audioOnlyWithSeparateTrack ? task.SecondaryAudioUrl! : task.Url;
+            int maxHeight = task.Quality.IsAudioOnly ? 360 : task.Quality.MaxHeight;
+
+            string localM3u8Path = Path.Combine(task.TempDir, "index_local.m3u8");
+            var existingSegments = await _db.GetSegmentsByTaskAsync(task.TaskId);
+
+            if (existingSegments.Count == 0)
+            {
+                var (mediaUrl, text) = await FetchMediaPlaylistAsync(primaryPlaylistUrl, task.Headers, maxHeight, ct);
+                var (localText, newSegments) = await BuildLocalPlaylistAsync(task, mediaUrl, text, prefix: "", ct);
+
+                await File.WriteAllTextAsync(localM3u8Path, localText, ct);
+                await _db.InsertSegmentsBatchAsync(newSegments);
+                existingSegments = newSegments;
+            }
+            else
+            {
+                EnsureEndList(localM3u8Path);
+            }
+
+            bool hasSeparateAudioToMux = !task.Quality.IsAudioOnly && !string.IsNullOrEmpty(task.SecondaryAudioUrl);
+            double videoSpan = hasSeparateAudioToMux ? 78.0 : 97.0;
+
+            await DownloadHlsSegmentListAsync(
+                task, existingSegments, persistProgressInDb: true,
+                progress, pctStart: 0, pctSpan: videoSpan,
+                label: task.Quality.IsAudioOnly ? "Đang tải âm thanh HLS" : "Đang tải HLS", ct);
+
+            string? localAudioM3u8Path = null;
+            if (hasSeparateAudioToMux)
+            {
+                localAudioM3u8Path = Path.Combine(task.TempDir, "audio_local.m3u8");
+                var (audioMediaUrl, audioText) = await FetchMediaPlaylistAsync(task.SecondaryAudioUrl!, task.Headers, 0, ct);
+                var (localAudioText, audioSegments) = await BuildLocalPlaylistAsync(task, audioMediaUrl, audioText, prefix: "aud_", ct);
+                await File.WriteAllTextAsync(localAudioM3u8Path, localAudioText, ct);
+
+                await DownloadHlsSegmentListAsync(
+                    task, audioSegments, persistProgressInDb: false,
+                    progress, pctStart: 78.0, pctSpan: 19.0,
+                    label: "Đang tải luồng Audio HLS", ct);
             }
 
             await _db.UpdateTaskStatusAsync(task.TaskId, DownloadStatus.REMUXING);
-            progress.Report((99, "Đang ghép luồng & chuẩn hóa thời lượng bằng FFmpeg..."));
 
-            double expectedSeconds = SumExtInf(localM3u8Path);
-            bool remuxOk = await _mediaProcessor.RemuxAndFixDurationAsync(
-                localM3u8Path, task.OutputPath, task.TempDir, isHls: true, expectedSeconds: expectedSeconds);
+            bool ok;
+            if (task.Quality.IsAudioOnly)
+            {
+                progress.Report((98.5, $"Đang trích xuất {task.Quality.AudioFormat.ToUpperInvariant()} {task.Quality.AudioBitrateKbps}kbps..."));
+                ok = await _mediaProcessor.ExtractAudioAsync(
+                    localM3u8Path, task.OutputPath, task.Quality.AudioFormat, task.Quality.AudioBitrateKbps,
+                    task.TempDir, isHls: true, ct: ct);
+            }
+            else if (localAudioM3u8Path != null)
+            {
+                progress.Report((98.5, "Đang ghép luồng Video + Audio bằng FFmpeg..."));
+                double expectedSeconds = SumExtInf(localM3u8Path);
+                ok = await _mediaProcessor.MuxVideoAndAudioAsync(
+                    localM3u8Path, localAudioM3u8Path, task.OutputPath, task.TempDir,
+                    isHls: true, expectedSeconds: expectedSeconds);
+            }
+            else
+            {
+                progress.Report((98.5, "Đang ghép luồng & chuẩn hóa thời lượng bằng FFmpeg..."));
+                double expectedSeconds = SumExtInf(localM3u8Path);
+                ok = await _mediaProcessor.RemuxAndFixDurationAsync(
+                    localM3u8Path, task.OutputPath, task.TempDir, isHls: true, expectedSeconds: expectedSeconds);
+            }
 
-            await FinishAsync(task, remuxOk, progress);
+            await FinishAsync(task, ok, progress);
         }
 
-        // ════════════════════════ MP4 TRỰC TIẾP ════════════════════════
+        // ════════════════════════ TẦNG (A/B): MP4 TRỰC TIẾP ĐA LUỒNG ════════════════════════
 
         private async Task ProcessDirectMp4DownloadAsync(
             DownloadTaskRecord task,
@@ -505,7 +908,6 @@ namespace LocalMediaBrowser
 
                 if (probeResp.StatusCode == HttpStatusCode.PartialContent)
                 {
-                    // Với 206, Content-Length chỉ là 1 byte; tổng dung lượng nằm trong Content-Range.
                     totalFileSize = probeResp.Content.Headers.ContentRange?.Length ?? 0;
                     supportsRange = totalFileSize > 2 * 1024 * 1024;
                 }
@@ -548,21 +950,18 @@ namespace LocalMediaBrowser
             long totalDownloaded = segments.Sum(s => File.Exists(s.LocalFilePath) ? new FileInfo(s.LocalFilePath).Length : 0L);
             using var semaphore = new SemaphoreSlim(4);
 
-            // Tải một phần. Nếu lỗi giữa chừng, lần thử lại sẽ tiếp tục từ byte đã có trên đĩa.
             async Task<bool> DownloadPartAsync(DownloadSegmentRecord seg)
             {
                 bool knownSize = seg.EndByte >= 0;
                 long expected = knownSize ? seg.EndByte - seg.StartByte + 1 : 0;
                 long existingLen = File.Exists(seg.LocalFilePath) ? new FileInfo(seg.LocalFilePath).Length : 0;
 
-                // Phần đã đủ: không tải lại, không nối thêm (bản cũ làm phình file -> hỏng video).
                 if (knownSize && existingLen == expected)
                 {
                     await _db.UpdateSegmentProgressAsync(task.TaskId, seg.SegmentIndex, existingLen, true);
                     return true;
                 }
 
-                // File thừa, hoặc không biết kích thước nên không thể tiếp tục theo byte -> tải lại từ đầu.
                 if ((knownSize && existingLen > expected) || (!knownSize && existingLen > 0))
                 {
                     File.Delete(seg.LocalFilePath);
@@ -589,7 +988,6 @@ namespace LocalMediaBrowser
                     if (isMultiPart)
                         throw new Exception("Máy chủ từ chối chia mảnh tải song song (trả về 200 OK thay vì 206).");
 
-                    // Một luồng, máy chủ bỏ qua Range -> tải lại toàn bộ.
                     Interlocked.Add(ref totalDownloaded, -existingLen);
                     existingLen = 0;
                     append = false;
@@ -617,7 +1015,6 @@ namespace LocalMediaBrowser
                     }
                 }
 
-                // Kết nối đứt giữa chừng mà không báo lỗi -> ném IOException để lần thử lại tiếp tục từ đây.
                 if (knownSize && segDownloaded != expected)
                     throw new IOException($"Phần {seg.SegmentIndex} thiếu dữ liệu ({segDownloaded}/{expected} byte).");
 
@@ -640,7 +1037,6 @@ namespace LocalMediaBrowser
 
             await Task.WhenAll(partTasks);
 
-            // Kiểm tra từng phần trước khi ghép
             foreach (var seg in segments)
             {
                 if (seg.EndByte < 0) continue;
@@ -664,15 +1060,24 @@ namespace LocalMediaBrowser
                 throw new IOException("Tệp sau khi ghép không khớp dung lượng gốc.");
 
             await _db.UpdateTaskStatusAsync(task.TaskId, DownloadStatus.REMUXING);
-            progress.Report((99, "Đang chuẩn hóa mốc thời gian bằng FFmpeg..."));
 
-            bool remuxOk = await _mediaProcessor.RemuxAndFixDurationAsync(
-                mergedRawMp4, task.OutputPath, task.TempDir, isHls: false);
+            bool ok;
+            if (task.Quality.IsAudioOnly)
+            {
+                progress.Report((98.5, $"Đang trích xuất {task.Quality.AudioFormat.ToUpperInvariant()} {task.Quality.AudioBitrateKbps}kbps..."));
+                ok = await _mediaProcessor.ExtractAudioAsync(
+                    mergedRawMp4, task.OutputPath, task.Quality.AudioFormat, task.Quality.AudioBitrateKbps,
+                    task.TempDir, isHls: false, ct: ct);
+            }
+            else
+            {
+                progress.Report((99, "Đang chuẩn hóa mốc thời gian bằng FFmpeg..."));
+                ok = await _mediaProcessor.RemuxAndFixDurationAsync(
+                    mergedRawMp4, task.OutputPath, task.TempDir, isHls: false);
+            }
 
-            await FinishAsync(task, remuxOk, progress);
+            await FinishAsync(task, ok, progress);
         }
-
-        // ════════════════════════ KẾT THÚC ════════════════════════
 
         private async Task FinishAsync(
             DownloadTaskRecord task,
@@ -687,7 +1092,7 @@ namespace LocalMediaBrowser
             else
             {
                 await _db.UpdateTaskStatusAsync(task.TaskId, DownloadStatus.FAILED);
-                progress.Report((0, "Lỗi ghép video (xem ffmpeg_errors.log trong AppData\\Local\\BN_Browse)"));
+                progress.Report((0, "Lỗi xử lý media (xem ffmpeg_errors.log trong AppData\\Local\\BN_Browse)"));
             }
         }
     }

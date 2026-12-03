@@ -8,6 +8,8 @@ namespace LocalMediaBrowser
     public partial class MainWindow
     {
         // ════════════════════════ TRANG THẺ MỚI (VisionOS Liquid Glass, chạy cục bộ) ════════════════════════
+        // Lưu ý: Vòng đời đa thẻ (CreateNewTab, SwitchToTab, CloseTabInternal, HandleNewWindowRequested)
+        // được quản lý tại MainWindow.Tabs.cs (mỗi thẻ sở hữu một WebView2CompositionControl độc lập).
         //
         // Bản cũ tải ảnh nền từ images.unsplash.com mỗi lần mở thẻ mới -> vi phạm yêu cầu "100% cục bộ,
         // không gửi thông tin ra server". Nay nền mặc định là gradient CSS thuần; ảnh người dùng chọn được
@@ -215,11 +217,19 @@ namespace LocalMediaBrowser
             </html>
             """;
 
-        private void RenderNewTabPage()
+        /// <summary>Dựng trang thẻ mới vào WebView của một thẻ cụ thể (thẻ nền cũng được, không chỉ thẻ đang chọn).</summary>
+        private void RenderNewTabPage(TabWebViewHost host)
         {
-            if (WebView.CoreWebView2 == null) return;
-            TxtUrl.Text = "bn://newtab";
-            UpdateBookmarkIconState("bn://newtab");
+            var core = host.Core;
+            if (core == null || host.IsClosed) return;
+
+            host.Tab.Url = "bn://newtab";
+            host.Tab.Title = "Thẻ mới";
+            if (IsActive(host))
+            {
+                TxtUrl.Text = "bn://newtab";
+                UpdateBookmarkIconState("bn://newtab");
+            }
 
             double mbSaved = Math.Round(_adsBlockedCount * 0.05, 1);
             string badge = _isPrivateWindow ? "<div class='private-tag'>Chế độ Riêng tư</div>" : "";
@@ -238,7 +248,7 @@ namespace LocalMediaBrowser
                 .Replace("%%SEC%%", seconds.ToString("0.###", CultureInfo.InvariantCulture))
                 .Replace("%%EASE%%", easing);
 
-            WebView.CoreWebView2.NavigateToString(html);
+            core.NavigateToString(html);
         }
     }
 }

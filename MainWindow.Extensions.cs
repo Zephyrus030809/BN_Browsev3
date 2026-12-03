@@ -28,7 +28,7 @@ namespace LocalMediaBrowser
         {
             _menuSheet.Close();
 
-            if (WebView.CoreWebView2 == null)
+            if (ProfileCore == null)
             {
                 MessageBox.Show("Trình duyệt chưa khởi tạo xong, hãy thử lại sau vài giây.",
                     "Tiện ích mở rộng", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -55,7 +55,7 @@ namespace LocalMediaBrowser
 
         private async Task ShowExtensionManagerAsync()
         {
-            var profile = WebView.CoreWebView2.Profile;
+            var profile = ProfileCore!.Profile;
             var fg = Brushes.White;
 
             var win = new Window
@@ -227,7 +227,7 @@ namespace LocalMediaBrowser
                     throw new FileNotFoundException("Không tìm thấy manifest.json trong thư mục/tệp đã chọn.");
 
                 string manifestDir = Path.GetDirectoryName(manifestPath)!;
-                var ext = await WebView.CoreWebView2.Profile.AddBrowserExtensionAsync(manifestDir);
+                var ext = await ProfileCore!.Profile.AddBrowserExtensionAsync(manifestDir);
 
                 var map = LoadExtensionRegistry();
                 map[ext.Id] = manifestDir;

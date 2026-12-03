@@ -40,7 +40,11 @@ namespace LocalMediaBrowser
         public bool MotionReduced { get; private set; }
         public bool PointerInside { get; private set; }
 
+        /// <summary>True khi người dùng đang kéo thanh chia Split View hoặc thay đổi kích thước vùng web: tạm ngưng lấy mẫu &amp; cập nhật shader để tránh nghẽn Dispatcher.</summary>
+        public bool IsSuspended => _manualSuspendCount > 0 || _resizeSuspendActive;
+
         public event Action? TierChanged;
+        public event Action<bool>? SuspensionChanged;
 
         /// <summary>0 = kính tối, 1 = kính sáng (đã làm mượt).</summary>
         public double Mode => _mode?.Current ?? 0.0;
@@ -68,6 +72,9 @@ namespace LocalMediaBrowser
         private DispatcherTimer? _sampleTimer;
         private long _activeUntilTick;
         private DispatcherTimer? _powerTimer;
+        private DispatcherTimer? _resizeResumeTimer;
+        private int _manualSuspendCount;
+        private bool _resizeSuspendActive;
 
         private GlassTier _perfCap = GlassTier.Full;
         private TimeSpan _lastRenderTime;
@@ -90,6 +97,8 @@ namespace LocalMediaBrowser
 
         private GlassManager() { }
 
+        private bool _initialized;
+
         // ════════════════════════ KẾT NỐI ════════════════════════
 
         public void Attach(Window window, FrameworkElement backdropSource, ResourceDictionary resources)
@@ -98,15 +107,30 @@ namespace LocalMediaBrowser
             BackdropSource = backdropSource;
             _resources = resources;
 
-            _px = Motion.CreateSpring(0, SpringParameters.Gentle, _ => { });
-            _py = Motion.CreateSpring(0, SpringParameters.Gentle, _ => { });
+            if (!_initialized)
+            {
+                _initialized = true;
 
-            // Làm mượt chế độ sáng/tối ~200ms (response 0.2, tới hạn)
-            _mode = Motion.CreateSpring(0, new SpringParameters(0.2, 1.0), _ => PublishPalette(), precision: 0.002);
-            _boost = Motion.CreateSpring(0, new SpringParameters(0.2, 1.0), _ => PublishPalette(), precision: 0.002);
+                _px = Motion.CreateSpring(0, SpringParameters.Gentle, _ => { });
+                _py = Motion.CreateSpring(0, SpringParameters.Gentle, _ => { });
+
+                // Làm mượt chế độ sáng/tối ~200ms (response 0.2, tới hạn)
+                _mode = Motion.CreateSpring(0, new SpringParameters(0.2, 1.0), _ => PublishPalette(), precision: 0.002);
+                _boost = Motion.CreateSpring(0, new SpringParameters(0.2, 1.0), _ => PublishPalette(), precision: 0.002);
+
+                SystemEvents.UserPreferenceChanged += (_, _) => Application.Current?.Dispatcher.BeginInvoke(Recompute);
+                SystemEvents.PowerModeChanged += (_, _) => Application.Current?.Dispatcher.BeginInvoke(Recompute);
+
+                _powerTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(15) };
+                _powerTimer.Tick += (_, _) => Recompute();
+                _powerTimer.Start();
+
+                CompositionTarget.Rendering += OnRendering;
+            }
 
             window.PreviewMouseMove += (_, e) =>
             {
+                if (!ReferenceEquals(Window, window)) Window = window;
                 Point p = e.GetPosition(window);
                 if (!PointerInside)
                 {
@@ -116,20 +140,32 @@ namespace LocalMediaBrowser
                 _px.SetTarget(p.X, SpringParameters.Gentle);
                 _py.SetTarget(p.Y, SpringParameters.Gentle);
             };
-            window.MouseLeave += (_, _) => PointerInside = false;
-
-            SystemEvents.UserPreferenceChanged += (_, _) => window.Dispatcher.BeginInvoke(Recompute);
-            SystemEvents.PowerModeChanged += (_, _) => window.Dispatcher.BeginInvoke(Recompute);
-            window.Closed += (_, _) => Motion.Dispose();
-
-            _powerTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(15) };
-            _powerTimer.Tick += (_, _) => Recompute();
-            _powerTimer.Start();
-
-            CompositionTarget.Rendering += OnRendering;
+            window.MouseLeave += (_, _) =>
+            {
+                if (ReferenceEquals(Window, window)) PointerInside = false;
+            };
 
             Recompute();
             PublishPalette();
+            Poke();
+        }
+
+        /// <summary>Cập nhật nguồn lấy mẫu nền khi người dùng chuyển thẻ (trỏ tới WebView2CompositionControl đang hiển thị).</summary>
+        public void SetBackdropSource(FrameworkElement? backdropSource)
+        {
+            if (ReferenceEquals(BackdropSource, backdropSource)) return;
+            BackdropSource = backdropSource;
+            Poke();
+        }
+
+        /// <summary>Đồng bộ lại cửa sổ, nguồn nền và bảng màu khi chuyển tiêu điểm giữa cửa sổ chính và cửa sổ riêng tư.</summary>
+        public void ActivateWindow(Window window, FrameworkElement? backdropSource, ResourceDictionary resources)
+        {
+            Window = window;
+            if (backdropSource != null) BackdropSource = backdropSource;
+            _resources = resources;
+            PublishPalette();
+            Poke();
         }
 
         public void Register(GlassSurface s)
@@ -140,10 +176,60 @@ namespace LocalMediaBrowser
 
         public void Unregister(GlassSurface s) => _surfaces.Remove(s);
 
+        /// <summary>Tạm ngưng / khôi phục toàn bộ lấy mẫu nền &amp; cập nhật GlassSurface (dùng khi kéo splitter hoặc khởi tạo Split View).</summary>
+        public void SetSuspended(bool suspended)
+        {
+            bool before = IsSuspended;
+            _manualSuspendCount = suspended ? _manualSuspendCount + 1 : Math.Max(0, _manualSuspendCount - 1);
+            ApplySuspensionChange(before);
+        }
+
+        /// <summary>Tạm ngưng ngắn hạn trong lúc sự kiện SizeChanged dồn dập (tự khôi phục sau 120ms ngừng kéo).</summary>
+        public void NotifyLayoutResizing()
+        {
+            bool before = IsSuspended;
+            _resizeSuspendActive = true;
+            if (_resizeResumeTimer == null)
+            {
+                _resizeResumeTimer = new DispatcherTimer(DispatcherPriority.Background)
+                {
+                    Interval = TimeSpan.FromMilliseconds(120)
+                };
+                _resizeResumeTimer.Tick += (_, _) =>
+                {
+                    _resizeResumeTimer.Stop();
+                    bool prev = IsSuspended;
+                    _resizeSuspendActive = false;
+                    ApplySuspensionChange(prev);
+                };
+            }
+            _resizeResumeTimer.Stop();
+            _resizeResumeTimer.Start();
+            ApplySuspensionChange(before);
+        }
+
+        private void ApplySuspensionChange(bool wasSuspended)
+        {
+            bool now = IsSuspended;
+            if (now == wasSuspended) return;
+
+            if (now)
+            {
+                _sampleTimer?.Stop();
+            }
+            else
+            {
+                Poke();
+            }
+
+            SuspensionChanged?.Invoke(now);
+        }
+
         /// <summary>Báo có chuyển động/cuộn/hoạt ảnh: bật lấy mẫu độ sáng trong ~1.2s kế tiếp.</summary>
         public void Poke()
         {
             _activeUntilTick = Environment.TickCount64 + 1200;
+            if (IsSuspended) return;
             if (_sampleTimer == null)
             {
                 _sampleTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(50) };   // 20 Hz
@@ -201,7 +287,7 @@ namespace LocalMediaBrowser
             double dt = (ra.RenderingTime - _lastRenderTime).TotalMilliseconds;
             _lastRenderTime = ra.RenderingTime;
 
-            if (_surfaces.Count == 0 || Tier < GlassTier.Lite || dt <= 0 || dt > 120) { _badFrames = 0; return; }
+            if (IsSuspended || _surfaces.Count == 0 || Tier < GlassTier.Lite || dt <= 0 || dt > 120) { _badFrames = 0; return; }
 
             _avgFrameMs = _avgFrameMs * 0.95 + dt * 0.05;
             _badFrames = _avgFrameMs > 22.0 ? _badFrames + 1 : Math.Max(0, _badFrames - 1);
@@ -218,9 +304,9 @@ namespace LocalMediaBrowser
 
         private void SampleTick()
         {
-            if (Environment.TickCount64 > _activeUntilTick || Tier < GlassTier.Blur)
+            if (IsSuspended || Environment.TickCount64 > _activeUntilTick || Tier < GlassTier.Blur)
             {
-                _sampleTimer?.Stop();           // rảnh -> tạm dừng
+                _sampleTimer?.Stop();           // rảnh hoặc đang tạm ngưng -> dừng timer
                 return;
             }
 

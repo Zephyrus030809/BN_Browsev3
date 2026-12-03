@@ -486,3 +486,6 @@ $RECYCLE.BIN/
 # Vim temporary swap files
 *.swp
 Tools/ffmpeg.exe
+Tools/ffmpeg.exe
+Tools/yt-dlp.exe
+*.zip

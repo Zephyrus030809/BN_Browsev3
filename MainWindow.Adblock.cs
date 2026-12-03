@@ -70,36 +70,47 @@ namespace LocalMediaBrowser
   }
 })();";
 
+        /// <summary>Bật/tắt CSS chặn quảng cáo cho MỌI thẻ đang mở và Split View.</summary>
         private async Task ApplyCosmeticShieldAsync()
         {
-            if (WebView.CoreWebView2 != null)
-                await ApplyCosmeticShieldToCoreAsync(WebView.CoreWebView2, isSplit: false);
+            foreach (var host in _tabHosts.Values.ToList())
+            {
+                if (host.Core == null || host.IsClosed) continue;
+                try
+                {
+                    host.CosmeticScriptId = await ReapplyCosmeticShieldAsync(host.Core, host.CosmeticScriptId, executeNow: host.HasNavigated);
+                }
+                catch { }
+            }
 
-            if (_splitViewInitialized && SplitWebView.CoreWebView2 != null)
-                await ApplyCosmeticShieldToCoreAsync(SplitWebView.CoreWebView2, isSplit: true);
+            if (_splitSession?.Core != null && !_splitSession.IsClosed)
+            {
+                try
+                {
+                    _splitSession.CosmeticScriptId = await ReapplyCosmeticShieldAsync(
+                        _splitSession.Core, _splitSession.CosmeticScriptId, executeNow: _splitSession.HasNavigated);
+                }
+                catch { }
+            }
         }
 
-        private async Task ApplyCosmeticShieldToCoreAsync(CoreWebView2 core, bool isSplit)
+        /// <summary>
+        /// Gỡ script cũ (nếu có), đăng ký lại theo trạng thái khiên và trả về ID script mới.
+        /// Trả về giá trị thay vì truyền ref qua await (tránh lại lỗi CS9217).
+        /// </summary>
+        private async Task<string?> ReapplyCosmeticShieldAsync(CoreWebView2 core, string? oldId, bool executeNow)
         {
-            string? oldId = isSplit ? _splitCosmeticScriptId : _cosmeticScriptId;
-            if (oldId != null)
-            {
-                core.RemoveScriptToExecuteOnDocumentCreated(oldId);
-                if (isSplit) _splitCosmeticScriptId = null;
-                else _cosmeticScriptId = null;
-            }
+            if (oldId != null) core.RemoveScriptToExecuteOnDocumentCreated(oldId);
 
             if (_adblockEnabled)
             {
                 string newId = await core.AddScriptToExecuteOnDocumentCreatedAsync(CosmeticShieldScript);
-                if (isSplit) _splitCosmeticScriptId = newId;
-                else _cosmeticScriptId = newId;
-                await core.ExecuteScriptAsync(CosmeticShieldScript);
+                if (executeNow) await core.ExecuteScriptAsync(CosmeticShieldScript);
+                return newId;
             }
-            else
-            {
-                await core.ExecuteScriptAsync("document.getElementById('bn-shield-css')?.remove();");
-            }
+
+            if (executeNow) await core.ExecuteScriptAsync("document.getElementById('bn-shield-css')?.remove();");
+            return null;
         }
 
         private bool IsAdRequest(string url)
@@ -144,19 +155,22 @@ namespace LocalMediaBrowser
             });
         }
 
-        private void AttachAdblock(CoreWebView2 core)
+        /// <param name="topLevelUri">URL tài liệu chính hiện tại của CHÍNH WebView này (mỗi thẻ một giá trị riêng).</param>
+        private EventHandler<CoreWebView2WebResourceRequestedEventArgs> AttachAdblock(CoreWebView2 core, Func<string?> topLevelUri)
         {
             core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
-            core.WebResourceRequested += OnWebResourceRequested;
+            EventHandler<CoreWebView2WebResourceRequestedEventArgs> handler = (_, e) => OnWebResourceRequested(core, e, topLevelUri());
+            core.WebResourceRequested += handler;
+            return handler;
         }
 
-        private void OnWebResourceRequested(object? sender, CoreWebView2WebResourceRequestedEventArgs e)
+        private void OnWebResourceRequested(CoreWebView2 core, CoreWebView2WebResourceRequestedEventArgs e, string? topLevelUri)
         {
-            if (!_adblockEnabled || sender is not CoreWebView2 core) return;
+            if (!_adblockEnabled) return;
 
             string url = e.Request.Uri;
             if (e.ResourceContext == CoreWebView2WebResourceContext.Document &&
-                string.Equals(url, _topLevelNavigationUri, StringComparison.OrdinalIgnoreCase))
+                string.Equals(url, topLevelUri, StringComparison.OrdinalIgnoreCase))
                 return;
 
             if (!IsAdRequest(url)) return;
@@ -165,23 +179,6 @@ namespace LocalMediaBrowser
             IncrementBlockedAds();
         }
 
-        private void HandleNewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
-        {
-            string uri = e.Uri ?? string.Empty;
-            bool isExtensionPage =
-                uri.StartsWith("chrome-extension://", StringComparison.OrdinalIgnoreCase) ||
-                uri.StartsWith("edge-extension://", StringComparison.OrdinalIgnoreCase);
-
-            e.Handled = true;
-
-            if (_adblockEnabled && !isExtensionPage && (!e.IsUserInitiated || IsAdRequest(uri)))
-            {
-                IncrementBlockedAds();
-                return;
-            }
-
-            CreateNewTab(uri, switchToTab: true);
-        }
-
+        // HandleNewWindowRequested: xem MainWindow.Tabs.cs (mở target="_blank"/chuột giữa/window.open thành thẻ mới).
     }
 }

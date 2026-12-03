@@ -22,9 +22,15 @@ namespace LocalMediaBrowser
         public string TaskId { get; set; } = string.Empty;
         public string Title { get; set; } = string.Empty;
         public string Url { get; set; } = string.Empty;
+        public string PageUrl { get; set; } = string.Empty;
         public string OutputPath { get; set; } = string.Empty;
         public string TempDir { get; set; } = string.Empty;
         public bool IsHls { get; set; }
+        public bool IsMpd { get; set; }
+        public bool UseYtDlp { get; set; }
+        public string? CookiesFilePath { get; set; }
+        public string? SecondaryAudioUrl { get; set; }
+        public DownloadQualitySelection Quality { get; set; } = new();
         public DownloadStatus Status { get; set; }
         public Dictionary<string, string> Headers { get; set; } = new();
     }
