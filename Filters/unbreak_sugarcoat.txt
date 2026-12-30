@@ -1,0 +1,31 @@
+[Adblock Plus 2.0]
+! Title: Aurelius — uBlock Origin Unbreak & Brave SugarCoat (Layer 4: Unbreak — Always Enabled with Default)
+! Description: Prevents site breakage on video players, login/OAuth flows, banking/e-commerce checkouts, and anti-adblock gates
+
+! --- OAuth, SSO & Payment Gateway Safeguards ---
+@@||accounts.google.com^$document,subdocument,popup,script,xmlhttprequest
+@@||accounts.youtube.com^$document,subdocument,popup,script,xmlhttprequest
+@@||oauth2.googleapis.com^$document,subdocument,popup,script,xmlhttprequest
+@@||appleid.apple.com^$document,subdocument,popup,script,xmlhttprequest
+@@||login.microsoftonline.com^$document,subdocument,popup,script,xmlhttprequest
+@@||login.live.com^$document,subdocument,popup,script,xmlhttprequest
+@@||github.com/login^$document,subdocument,popup
+@@||api.x.com/oauth^$document,subdocument,popup,xmlhttprequest
+@@||id.zalo.me^$document,subdocument
+@@||oauth.zaloapp.com^$document,subdocument
+@@||challenges.cloudflare.com^$script,subdocument,xmlhttprequest
+@@||hcaptcha.com^$script,subdocument,xmlhttprequest
+@@||www.google.com/recaptcha/$script,subdocument,xmlhttprequest
+@@||www.gstatic.com/recaptcha/$script
+
+! --- Video Streaming & CDN Unbreak Rules ---
+@@||googlevideo.com/videoplayback$media,xmlhttprequest
+@@||ytimg.com^$image,script,stylesheet
+@@||jnn-pa.googleapis.com^$xmlhttprequest,domain=youtube.com
+@@||vimeocdn.com^$media,script,xmlhttprequest
+@@||tiktokcdn.com^$media,xmlhttprequest
+@@||fbcdn.net^$media,image,script
+@@||cdninstagram.com^$media,image
+
+! --- SugarCoat Shims for Common SDK Dependencies ---
+||www.googletagmanager.com/gtm.js$script,redirect=google-analytics_analytics.js

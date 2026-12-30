@@ -1,0 +1,30 @@
+[Adblock Plus 2.0]
+! Title: Aurelius — Regional First-Party & YouTube Ad Rules (Layer 3: First-Party)
+! Description: Regional Vietnamese first-party ad containers, YouTube ad endpoints, and inline promo slots
+
+! --- YouTube Network Ad Endpoints (paired with YouTubeAdShield JSON filter) ---
+||youtube.com/api/stats/ads^
+||youtube.com/pagead/*
+||youtube.com/ptracking^
+||youtube.com/get_midroll_info^
+||doubleclick.net/pagead/*$domain=youtube.com
+||googleads.g.doubleclick.net/pagead/id$domain=youtube.com
+
+! --- Vietnamese First-Party Ad Networks & Self-Hosted Promo Containers ---
+||admicro.vn^$third-party
+||adtima.vn^$third-party
+||eclick.vn^$third-party
+||adsplay.net^$third-party
+||ambientplatform.vn^$third-party
+||novanet.vn^$third-party
+||cleverads.vn^$third-party
+||yomedia.vn^$third-party
+||blueserving.com^$third-party
+
+vnexpress.net##.box_quangcao, .banner-ads, [id^="sis_"], .lazy_ad
+dantri.com.vn##.dt-ads, [id^="admzone"], .ads-wrapper
+tuoitre.vn##.VCSortableInPreviewMode[type="insertembedcode"], [id^="admzone"]
+thanhnien.vn##[id^="admzone"], .ads-banner, .zone-ads
+kenh14.vn,cafef.vn,genk.vn,gamek.vn,soha.vn##[id^="admzone"], .adm-sponsor, .k14-ad-wrapper
+24h.com.vn##.banner-quang-cao, [id^="div_ad_"], .box-quang-cao
+zingnews.vn,znews.vn##.ad-box, .banner-ads, [id^="adtima"]

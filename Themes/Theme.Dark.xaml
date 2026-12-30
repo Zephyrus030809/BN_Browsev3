@@ -1,0 +1,255 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                    xmlns:po="http://schemas.microsoft.com/winfx/2006/xaml/presentation/options"
+                    mc:Ignorable="po">
+
+    <!-- ==================== DARK LIQUID GLASS PALETTE (DEFAULT) ==================== -->
+    <SolidColorBrush x:Key="WindowBaseBackgroundBrush" Color="#F20A0E17" po:Freeze="True"/>
+    <SolidColorBrush x:Key="WebHostBackgroundBrush" Color="#070A12" po:Freeze="True"/>
+
+    <!-- Layered Mesh Auras (0 BlurEffect, 100% Frozen GPU Gradients) -->
+    <RadialGradientBrush x:Key="WindowAuraTopLeftBrush" Center="0.14,0.08" GradientOrigin="0.14,0.08" RadiusX="0.48" RadiusY="0.56" po:Freeze="True">
+        <GradientStop Color="#2038BDF8" Offset="0.0"/>
+        <GradientStop Color="#0A38BDF8" Offset="0.55"/>
+        <GradientStop Color="#000A0E17" Offset="1.0"/>
+    </RadialGradientBrush>
+    <RadialGradientBrush x:Key="WindowAuraTopRightBrush" Center="0.88,0.10" GradientOrigin="0.88,0.10" RadiusX="0.44" RadiusY="0.52" po:Freeze="True">
+        <GradientStop Color="#1CA855F7" Offset="0.0"/>
+        <GradientStop Color="#08A855F7" Offset="0.55"/>
+        <GradientStop Color="#000A0E17" Offset="1.0"/>
+    </RadialGradientBrush>
+    <RadialGradientBrush x:Key="WindowAuraBottomCenterBrush" Center="0.52,0.92" GradientOrigin="0.52,0.92" RadiusX="0.54" RadiusY="0.52" po:Freeze="True">
+        <GradientStop Color="#1610B981" Offset="0.0"/>
+        <GradientStop Color="#0610B981" Offset="0.58"/>
+        <GradientStop Color="#000A0E17" Offset="1.0"/>
+    </RadialGradientBrush>
+
+    <!-- Core Typography & Edge (WCAG AA >= 4.5:1) -->
+    <SolidColorBrush x:Key="GlassFg" Color="#F8FAFC" po:Freeze="True"/>
+    <SolidColorBrush x:Key="GlassFgMuted" Color="#B6C2D2" po:Freeze="True"/>
+    <SolidColorBrush x:Key="GlassEdge" Color="#2CFFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="GlassDividerBrush" Color="#1EFFFFFF" po:Freeze="True"/>
+
+    <!-- Apple Liquid Glass Menu / Flyout / Sidebar Material Tokens (Frozen, 0 Inner Neon Glow) -->
+    <LinearGradientBrush x:Key="GlassMenuTintBrush" StartPoint="0,0" EndPoint="1,1" po:Freeze="True">
+        <GradientStop Color="#7E172133" Offset="0.0"/>
+        <GradientStop Color="#74121A29" Offset="0.52"/>
+        <GradientStop Color="#840F1624" Offset="1.0"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="GlassClearTintBrush" StartPoint="0,0" EndPoint="1,1" po:Freeze="True">
+        <GradientStop Color="#6A162032" Offset="0.0"/>
+        <GradientStop Color="#72101826" Offset="1.0"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="GlassFallbackSurfaceBrush" StartPoint="0,0" EndPoint="1,1" po:Freeze="True">
+        <GradientStop Color="#C41A2438" Offset="0.0"/>
+        <GradientStop Color="#CC131B2B" Offset="0.55"/>
+        <GradientStop Color="#D2101725" Offset="1.0"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="GlassSpecularBorderBrush" StartPoint="0,0" EndPoint="1,1" po:Freeze="True">
+        <GradientStop Color="#88FFFFFF" Offset="0.0"/>
+        <GradientStop Color="#3EFFFFFF" Offset="0.24"/>
+        <GradientStop Color="#16FFFFFF" Offset="0.64"/>
+        <GradientStop Color="#28FFFFFF" Offset="1.0"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="GlassInnerTopSheenBrush" StartPoint="0,0" EndPoint="0.58,0.88" po:Freeze="True">
+        <GradientStop Color="#15FFFFFF" Offset="0.0"/>
+        <GradientStop Color="#05FFFFFF" Offset="0.30"/>
+        <GradientStop Color="#00FFFFFF" Offset="1.0"/>
+    </LinearGradientBrush>
+    <SolidColorBrush x:Key="GlassShadowFillBrush" Color="#08000000" po:Freeze="True"/>
+    <SolidColorBrush x:Key="IconRegularBrush" Color="#E2E8F0" po:Freeze="True"/>
+    <SolidColorBrush x:Key="IconMutedBrush" Color="#94A3B8" po:Freeze="True"/>
+    <SolidColorBrush x:Key="CaretAccentBrush" Color="#7DD3FC" po:Freeze="True"/>
+
+    <!-- Primary Brand & Accent -->
+    <SolidColorBrush x:Key="PrimaryAccentBrush" Color="#38BDF8" po:Freeze="True"/>
+    <SolidColorBrush x:Key="PrimaryAccentTextBrush" Color="#7DD3FC" po:Freeze="True"/>
+    <SolidColorBrush x:Key="PrimaryAccentSoftBgBrush" Color="#3838BDF8" po:Freeze="True"/>
+    <SolidColorBrush x:Key="PrimaryAccentCardBgBrush" Color="#2838BDF8" po:Freeze="True"/>
+    <SolidColorBrush x:Key="PrimaryAccentBorderBrush" Color="#B038BDF8" po:Freeze="True"/>
+    <SolidColorBrush x:Key="PrimaryCtaBgBrush" Color="#CC10B981" po:Freeze="True"/>
+    <SolidColorBrush x:Key="PrimaryCtaFgBrush" Color="#FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="SecondaryCtaBgBrush" Color="#CC0284C7" po:Freeze="True"/>
+
+    <!-- Top Chrome & Active Tab Pill -->
+    <LinearGradientBrush x:Key="ChromeSurfaceBrush" StartPoint="0,0" EndPoint="0,1" po:Freeze="True">
+        <GradientStop Color="#8C101726" Offset="0"/>
+        <GradientStop Color="#B8090D16" Offset="1"/>
+    </LinearGradientBrush>
+    <SolidColorBrush x:Key="ChromeBottomBorderBrush" Color="#24FFFFFF" po:Freeze="True"/>
+    <LinearGradientBrush x:Key="ChromeTopRimBrush" StartPoint="0,0" EndPoint="1,0" po:Freeze="True">
+        <GradientStop Color="#12FFFFFF" Offset="0"/>
+        <GradientStop Color="#55FFFFFF" Offset="0.5"/>
+        <GradientStop Color="#12FFFFFF" Offset="1"/>
+    </LinearGradientBrush>
+
+    <LinearGradientBrush x:Key="ActiveTabPillBgBrush" StartPoint="0,0" EndPoint="0,1" po:Freeze="True">
+        <GradientStop Color="#44FFFFFF" Offset="0.0"/>
+        <GradientStop Color="#1E94A3B8" Offset="0.42"/>
+        <GradientStop Color="#26FFFFFF" Offset="1.0"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="ActiveTabPillBorderBrush" StartPoint="0,0" EndPoint="0,1" po:Freeze="True">
+        <GradientStop Color="#CCFFFFFF" Offset="0.0"/>
+        <GradientStop Color="#30FFFFFF" Offset="1.0"/>
+    </LinearGradientBrush>
+    <Color x:Key="ActiveTabShadowColor">#000000</Color>
+
+    <SolidColorBrush x:Key="TabInactiveFgBrush" Color="#CBD5E1" po:Freeze="True"/>
+    <SolidColorBrush x:Key="TabSelectedFgBrush" Color="#FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="TabHoverBgBrush" Color="#14FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="VTabIdleBgBrush" Color="#0C808080" po:Freeze="True"/>
+    <SolidColorBrush x:Key="VTabHoverBgBrush" Color="#22808080" po:Freeze="True"/>
+    <SolidColorBrush x:Key="TabStateBadgeFgBrush" Color="#7DD3FC" po:Freeze="True"/>
+
+    <!-- Omnibox & Controls -->
+    <LinearGradientBrush x:Key="OmniboxBgBrush" StartPoint="0,0" EndPoint="0,1" po:Freeze="True">
+        <GradientStop Color="#24FFFFFF" Offset="0"/>
+        <GradientStop Color="#12FFFFFF" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="OmniboxBorderBrush" StartPoint="0,0" EndPoint="0,1" po:Freeze="True">
+        <GradientStop Color="#66FFFFFF" Offset="0"/>
+        <GradientStop Color="#22FFFFFF" Offset="1"/>
+    </LinearGradientBrush>
+    <SolidColorBrush x:Key="OmniboxFocusBorderBrush" Color="#AA7DD3FC" po:Freeze="True"/>
+    <Color x:Key="OmniboxFocusGlowColor">#38BDF8</Color>
+
+    <SolidColorBrush x:Key="MinimalBtnBgBrush" Color="#14FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="MinimalBtnFgBrush" Color="#E2E8F0" po:Freeze="True"/>
+    <LinearGradientBrush x:Key="MinimalBtnBorderBrush" StartPoint="0,0" EndPoint="0,1" po:Freeze="True">
+        <GradientStop Color="#5CFFFFFF" Offset="0"/>
+        <GradientStop Color="#1AFFFFFF" Offset="1"/>
+    </LinearGradientBrush>
+    <SolidColorBrush x:Key="MinimalBtnHoverBgBrush" Color="#1FFFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="MinimalBtnHoverBorderBrush" Color="#55FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="MinimalBtnPressBgBrush" Color="#4038BDF8" po:Freeze="True"/>
+
+    <SolidColorBrush x:Key="GhostBtnFgBrush" Color="#CBD5E1" po:Freeze="True"/>
+    <SolidColorBrush x:Key="GhostBtnHoverBgBrush" Color="#22FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="MenuHoverBgBrush" Color="#20FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="MenuPressBgBrush" Color="#2E38BDF8" po:Freeze="True"/>
+    <SolidColorBrush x:Key="ListSelectedBgBrush" Color="#2A38BDF8" po:Freeze="True"/>
+
+    <SolidColorBrush x:Key="CaptionBtnFgBrush" Color="#94A3B8" po:Freeze="True"/>
+    <SolidColorBrush x:Key="CaptionBtnHoverBgBrush" Color="#24FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="CaptionBtnHoverFgBrush" Color="#FFFFFF" po:Freeze="True"/>
+
+    <!-- Surfaces, Inputs, Split View -->
+    <SolidColorBrush x:Key="CardSurfaceBgBrush" Color="#1A808080" po:Freeze="True"/>
+    <SolidColorBrush x:Key="CardUnselectedBgBrush" Color="#14808080" po:Freeze="True"/>
+    <SolidColorBrush x:Key="InputFieldBgBrush" Color="#24000000" po:Freeze="True"/>
+    <SolidColorBrush x:Key="ModalScrimBrush" Color="#88050811" po:Freeze="True"/>
+    <SolidColorBrush x:Key="SplitToolbarBgBrush" Color="#121A2B" po:Freeze="True"/>
+    <SolidColorBrush x:Key="SplitUrlBoxBgBrush" Color="#1CFFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="SplitContainerBgBrush" Color="#0A0E17" po:Freeze="True"/>
+    <SolidColorBrush x:Key="SplitSplitterBgBrush" Color="#140A0E17" po:Freeze="True"/>
+    <SolidColorBrush x:Key="SplitGripBrush" Color="#55FFFFFF" po:Freeze="True"/>
+
+    <!-- Dynamic Island -->
+    <LinearGradientBrush x:Key="IslandBgBrush" StartPoint="0,0" EndPoint="0,1" po:Freeze="True">
+        <GradientStop Color="#EB0F172A" Offset="0"/>
+        <GradientStop Color="#F2070B12" Offset="1"/>
+    </LinearGradientBrush>
+    <SolidColorBrush x:Key="IslandFgBrush" Color="#F8FAFC" po:Freeze="True"/>
+    <LinearGradientBrush x:Key="IslandNormalBorderBrush" StartPoint="0,0" EndPoint="0,1" po:Freeze="True">
+        <GradientStop Color="#8034D399" Offset="0"/>
+        <GradientStop Color="#26FFFFFF" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="IslandErrorBorderBrush" StartPoint="0,0" EndPoint="0,1" po:Freeze="True">
+        <GradientStop Color="#AAF87171" Offset="0"/>
+        <GradientStop Color="#28FFFFFF" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="IslandWarningBorderBrush" StartPoint="0,0" EndPoint="0,1" po:Freeze="True">
+        <GradientStop Color="#AAFBBF24" Offset="0"/>
+        <GradientStop Color="#28FFFFFF" Offset="1"/>
+    </LinearGradientBrush>
+    <SolidColorBrush x:Key="IslandProgressTrackBgBrush" Color="#26FFFFFF" po:Freeze="True"/>
+    <LinearGradientBrush x:Key="IslandProgressFillBrush" StartPoint="0,0" EndPoint="1,0" po:Freeze="True">
+        <GradientStop Color="#34D399" Offset="0"/>
+        <GradientStop Color="#38BDF8" Offset="1"/>
+    </LinearGradientBrush>
+    <Color x:Key="SurfaceShadowColor">#000000</Color>
+
+    <!-- Status Badges (Adblock Success, Preview Warning, Partial Full-Stream, Docs, Error) -->
+    <SolidColorBrush x:Key="SuccessBadgeBgBrush" Color="#2610B981" po:Freeze="True"/>
+    <SolidColorBrush x:Key="SuccessBadgeBorderBrush" Color="#5534D399" po:Freeze="True"/>
+    <SolidColorBrush x:Key="SuccessBadgeFgBrush" Color="#6EE7B7" po:Freeze="True"/>
+    <SolidColorBrush x:Key="ShieldStrokeBrush" Color="#34D399" po:Freeze="True"/>
+
+    <SolidColorBrush x:Key="PreviewBadgeBgBrush" Color="#38F59E0B" po:Freeze="True"/>
+    <SolidColorBrush x:Key="PreviewBadgeBorderBrush" Color="#CCF59E0B" po:Freeze="True"/>
+    <SolidColorBrush x:Key="PreviewBadgeFgBrush" Color="#FDE68A" po:Freeze="True"/>
+
+    <SolidColorBrush x:Key="FullStreamBadgeBgBrush" Color="#300EA5E9" po:Freeze="True"/>
+    <SolidColorBrush x:Key="FullStreamBadgeBorderBrush" Color="#8838BDF8" po:Freeze="True"/>
+    <SolidColorBrush x:Key="FullStreamBadgeFgBrush" Color="#7DD3FC" po:Freeze="True"/>
+
+    <SolidColorBrush x:Key="DocBadgeBgBrush" Color="#3038BDF8" po:Freeze="True"/>
+    <SolidColorBrush x:Key="DocBadgeFgBrush" Color="#7DD3FC" po:Freeze="True"/>
+
+    <SolidColorBrush x:Key="ErrorBadgeBgBrush" Color="#38EF4444" po:Freeze="True"/>
+    <SolidColorBrush x:Key="ErrorBadgeBorderBrush" Color="#D9EF4444" po:Freeze="True"/>
+    <SolidColorBrush x:Key="ErrorBadgeFgBrush" Color="#FECACA" po:Freeze="True"/>
+    <SolidColorBrush x:Key="ErrorDotBrush" Color="#F87171" po:Freeze="True"/>
+
+    <SolidColorBrush x:Key="SegmentedSelectedBgBrush" Color="#3D38BDF8" po:Freeze="True"/>
+    <SolidColorBrush x:Key="SegmentedSelectedFgBrush" Color="#E0F2FE" po:Freeze="True"/>
+    <SolidColorBrush x:Key="SegmentedIdleBgBrush" Color="#1694A3B8" po:Freeze="True"/>
+    <SolidColorBrush x:Key="SegmentedIdleFgBrush" Color="#94A3B8" po:Freeze="True"/>
+
+    <!-- Pure XAML New Tab Page -->
+    <LinearGradientBrush x:Key="NtpBaseOverlayBrush" StartPoint="0,0" EndPoint="1,1" po:Freeze="True">
+        <GradientStop Color="#99080C16" Offset="0"/>
+        <GradientStop Color="#D6070A12" Offset="1"/>
+    </LinearGradientBrush>
+    <RadialGradientBrush x:Key="NtpAuraTopLeftBrush" po:Freeze="True">
+        <GradientStop Color="#4838BDF8" Offset="0"/>
+        <GradientStop Color="#0038BDF8" Offset="1"/>
+    </RadialGradientBrush>
+    <RadialGradientBrush x:Key="NtpAuraTopRightBrush" po:Freeze="True">
+        <GradientStop Color="#2410B981" Offset="0"/>
+        <GradientStop Color="#0010B981" Offset="1"/>
+    </RadialGradientBrush>
+    <RadialGradientBrush x:Key="NtpAuraBottomBrush" po:Freeze="True">
+        <GradientStop Color="#44A855F7" Offset="0"/>
+        <GradientStop Color="#00A855F7" Offset="1"/>
+    </RadialGradientBrush>
+    <LinearGradientBrush x:Key="NtpClockFgBrush" StartPoint="0,0" EndPoint="0,1" po:Freeze="True">
+        <GradientStop Color="#FFFFFF" Offset="0"/>
+        <GradientStop Color="#9EFFFFFF" Offset="1"/>
+    </LinearGradientBrush>
+    <SolidColorBrush x:Key="NtpSearchBgBrush" Color="#18FFFFFF" po:Freeze="True"/>
+    <LinearGradientBrush x:Key="NtpSearchBorderBrush" StartPoint="0,0" EndPoint="0,1" po:Freeze="True">
+        <GradientStop Color="#80FFFFFF" Offset="0"/>
+        <GradientStop Color="#24FFFFFF" Offset="1"/>
+    </LinearGradientBrush>
+    <SolidColorBrush x:Key="NtpSearchWatermarkFgBrush" Color="#7AFFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="NtpSearchInputFgBrush" Color="#FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="NtpSearchBtnBgBrush" Color="#2EFFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="NtpSearchBtnFgBrush" Color="#FFFFFF" po:Freeze="True"/>
+
+    <SolidColorBrush x:Key="NtpTileBgBrush" Color="#16FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="NtpTileBorderBrush" Color="#44FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="NtpTileIconBgBrush" Color="#22FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="NtpTileIconBorderBrush" Color="#55FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="NtpTileIconFgBrush" Color="#F8FAFC" po:Freeze="True"/>
+    <SolidColorBrush x:Key="NtpTileLabelFgBrush" Color="#D4FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="NtpStatsTextFgBrush" Color="#BFFFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="NtpStatsDividerBrush" Color="#33FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="NtpPrivateBadgeBgBrush" Color="#38A855F7" po:Freeze="True"/>
+    <SolidColorBrush x:Key="NtpPrivateBadgeBorderBrush" Color="#73C084FC" po:Freeze="True"/>
+    <SolidColorBrush x:Key="NtpPrivateBadgeFgBrush" Color="#E9D5FF" po:Freeze="True"/>
+
+    <!-- ToolTip, ContextMenu & ScrollBar -->
+    <SolidColorBrush x:Key="ToolTipBgBrush" Color="#F50B111E" po:Freeze="True"/>
+    <SolidColorBrush x:Key="ToolTipFgBrush" Color="#F1F5F9" po:Freeze="True"/>
+    <SolidColorBrush x:Key="ToolTipBorderBrush" Color="#4DFFFFFF" po:Freeze="True"/>
+
+    <SolidColorBrush x:Key="ContextMenuBgBrush" Color="#F50F172A" po:Freeze="True"/>
+    <SolidColorBrush x:Key="ContextMenuFgBrush" Color="#F8FAFC" po:Freeze="True"/>
+    <SolidColorBrush x:Key="ContextMenuBorderBrush" Color="#3DFFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="ContextMenuHoverBgBrush" Color="#2E38BDF8" po:Freeze="True"/>
+
+    <SolidColorBrush x:Key="ScrollThumbBrush" Color="#40FFFFFF" po:Freeze="True"/>
+    <SolidColorBrush x:Key="ScrollThumbHoverBrush" Color="#75FFFFFF" po:Freeze="True"/>
+</ResourceDictionary>

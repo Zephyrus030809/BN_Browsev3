@@ -1,0 +1,33 @@
+[Adblock Plus 2.0]
+! Title: Aurelius — uBlock Origin Filters & Brave Specific Surrogates (Layer 1: Default)
+! Description: Core network redirects ($redirect=...), scriptlet defusers (##+js(...)), and ad network rules
+
+! --- Surrogate Redirects (Prevent Anti-Adblock Breakage) ---
+||pagead2.googlesyndication.com/pagead/js/adsbygoogle.js$script,redirect=googlesyndication_adsbygoogle.js
+||googlesyndication.com/pagead/js/adsbygoogle.js$script,redirect=googlesyndication_adsbygoogle.js
+||securepubads.g.doubleclick.net/tag/js/gpt.js$script,redirect=googletagservices_gpt.js
+||www.googletagservices.com/tag/js/gpt.js$script,redirect=googletagservices_gpt.js
+||doubleclick.net/instream/ad_status.js$script,redirect=noop.js
+||imasdk.googleapis.com/js/sdkloader/ima3.js$script,redirect=noop.js
+
+! --- High-Frequency Pop-Under & Malvertising Networks ---
+||popads.net^$important
+||popcash.net^$important
+||propellerads.com^$important
+||adsterra.com^$important
+||exoclick.com^$important
+||clickadu.com^$important
+||hilltopads.net^$important
+||monetag.com^$important
+||onclickads.net^$important
+||onclkds.com^$important
+||trafficjunky.net^$important
+||adskeeper.com^$third-party
+||mgid.com^$third-party
+||taboola.com^$third-party
+||outbrain.com^$third-party
+||revcontent.com^$third-party
+
+! --- Anti-Adblock Defuser Scriptlets ---
+*##+js(nobab.js)
+*##+js(nofab.js)

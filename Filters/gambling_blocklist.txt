@@ -1,0 +1,190 @@
+! Title: Aurelius Gambling, Bookmaker & Pop-under Redirect Blocklist
+! Format: Combined Adblock (||domain^) and Hosts (0.0.0.0 domain) rules
+! Covers Vietnamese betting/bookmaker networks, casino mirrors, and pop-under redirectors
+
+! --- Major Vietnamese & Asian Bookmaker / Betting Domains ---
+||8xbet.com^
+||8xbet.net^
+||8xbet.vip^
+||8xbet.win^
+||8xbet.app^
+||8xbet.bet^
+||8xbet.cc^
+||8xbet.club^
+||kubet.com^
+||kubet.net^
+||kubet.vip^
+||kubet.win^
+||kubet11.com^
+||kubet77.com^
+||kubet88.com^
+||ku11.net^
+||jun88.com^
+||jun88.net^
+||jun88.vip^
+||jun88.tv^
+||jun88.win^
+||hi88.com^
+||hi88.vip^
+||hi88.win^
+||hi88.bet^
+||new88.com^
+||new88.vip^
+||new88.today^
+||new88.bet^
+||789bet.com^
+||789bet.vip^
+||789bet.win^
+||789bet.net^
+||f8bet.com^
+||f8bet.vip^
+||f8bet.net^
+||f8bet.win^
+||shbet.com^
+||shbet.vip^
+||shbet.win^
+||shbet.net^
+||mb66.com^
+||mb66.vip^
+||mb66.bet^
+||ok9.com^
+||ok9.vip^
+||ok9.win^
+||go88.com^
+||go88.vip^
+||go88.win^
+||go88.club^
+||go88.live^
+||sunwin.com^
+||sunwin.vip^
+||sunwin.win^
+||sunwin.club^
+||sun20.win^
+||rikvip.com^
+||rikvip.vip^
+||rikvip.win^
+||rikvip.club^
+||hitclub.win^
+||hitclub.vip^
+||b52club.win^
+||b52.club^
+||789club.win^
+||789.club^
+||iwin.net^
+||iwin.club^
+||iwin68.club^
+||twin68.com^
+||bet88.com^
+||bet88.vip^
+||bet88.vn^
+||188bet.com^
+||188bet.vip^
+||w88.com^
+||w88.vin^
+||w88ud.com^
+||m88.com^
+||fun88.com^
+||fun88.vin^
+||fb88.com^
+||fb88.vip^
+||vn88.com^
+||vn88.vip^
+||dafabet.com^
+||1xbet.com^
+||1xbet.vn^
+||22bet.com^
+||melbet.com^
+||bong88.com^
+||bong8899.com^
+||sv388.com^
+||ae888.com^
+||ae888.vip^
+||qh88.com^
+||qh88.vip^
+||ee88.com^
+||ee88.vip^
+||tk88.com^
+||tk88.vip^
+||mu88.com^
+||mu88.vip^
+||s666.com^
+||s666.vip^
+||sin88.com^
+||debet.info^
+||zbet.vn^
+||oxbet.com^
+||five88.win^
+||lucky88.in^
+||may88.com^
+||red88.us^
+||sky88.in^
+||mibet.cc^
+||nbet.win^
+||ta88.com^
+||uk88.top^
+||xo88.win^
+||123b.com^
+||33win.com^
+||33win.vip^
+||77win.com^
+||88clb.com^
+||99ok.com^
+||abc8.com^
+||alo789.com^
+||bj88.com^
+||bk8.com^
+||cmd368.com^
+||gk88.com^
+||hb88.com^
+||hello88.com^
+||j88.com^
+||k9win.com^
+||king88.com^
+||kuwin.com^
+||ole777.com^
+||qq88.com^
+||rr88.com^
+||thabet.com^
+||thabet.vip^
+||u888.com^
+||v9bet.com^
+||vipwin.com^
+||ww88.com^
+||stake.com^
+||bc.game^
+
+! --- Pop-under, Clickjack & Intermediate Ad Redirector Networks ---
+0.0.0.0 popads.net
+0.0.0.0 serve.popads.net
+0.0.0.0 popcash.net
+0.0.0.0 propellerads.com
+0.0.0.0 adsterra.com
+0.0.0.0 highperformanceformat.com
+0.0.0.0 profitablecpmrate.com
+0.0.0.0 effectivegatecpm.com
+0.0.0.0 exoclick.com
+0.0.0.0 syndication.exoclick.com
+0.0.0.0 juicyads.com
+0.0.0.0 trafficjunky.net
+0.0.0.0 trafficstars.com
+0.0.0.0 clickadu.com
+0.0.0.0 hilltopads.net
+0.0.0.0 hilltopads.com
+0.0.0.0 adcash.com
+0.0.0.0 bidvertiser.com
+0.0.0.0 Galaksion.com
+0.0.0.0 galaksion.com
+0.0.0.0 monetag.com
+0.0.0.0 onclickmax.com
+0.0.0.0 onclickads.net
+0.0.0.0 onclkds.com
+0.0.0.0 pushame.com
+0.0.0.0 richads.com
+0.0.0.0 rollerads.com
+0.0.0.0 admaven.com
+0.0.0.0 ad-maven.com
+0.0.0.0 linkvertise.com
+0.0.0.0 ouo.io
+0.0.0.0 shrinkme.io
+0.0.0.0 bc.vc
+0.0.0.0 adf.ly

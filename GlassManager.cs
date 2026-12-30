@@ -1,30 +1,31 @@
+#nullable enable
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
-using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Media3D;
-using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
 
 namespace LocalMediaBrowser
 {
-    /// <summary>Mức chất lượng của vật liệu kính, từ rẻ nhất đến đắt nhất.</summary>
+    /// <summary>Quality tiers for Liquid Glass surfaces, from lightest to fullest optical fidelity.</summary>
     public enum GlassTier
     {
-        Opaque = 0,   // Giảm trong suốt / High Contrast: bề mặt đặc, màu thích ứng
-        Tint = 1,     // Pin yếu / GPU yếu: chỉ phủ màu bán trong suốt, không lấy mẫu nền
-        Blur = 2,     // BlurEffect có sẵn trên nền sống (không HLSL)
-        Lite = 3,     // HLSL, 1 kênh màu, 8 mẫu
-        Full = 4      // HLSL đầy đủ: khúc xạ + tán sắc + blur biến thiên
+        Opaque = 0,   // High Contrast / OS Transparency disabled
+        Tint = 1,     // Battery Saver / Tier-0 software rendering: semi-transparent tint only
+        Blur = 2,     // One-shot off-thread blurred backdrop + DynamicResource translucent glass tint
+        Lite = 3,     // Blurred backdrop + lightweight single-channel squircle refraction shader
+        Full = 4      // Blurred backdrop + 3-channel squircle edge refraction & 1px directional Fresnel rim
     }
 
     /// <summary>
-    /// Điều phối toàn bộ vật liệu Liquid Glass: chọn tier theo trợ năng/pin/hiệu năng, lấy mẫu độ sáng nền
-    /// (lưới 16x16, 15–30Hz khi có hoạt động, tạm dừng khi rảnh), nội suy tint 150–250ms và ép tương phản WCAG AA.
+    /// Coordinates Liquid Glass material tiers, accessibility/battery state, theme synchronization,
+    /// and Split View resize suspension — with ZERO idle <see cref="CompositionTarget.Rendering"/> loops
+    /// and ZERO UI-thread Registry / HLSL compilation blocking during startup.
     /// </summary>
     public sealed class GlassManager
     {
@@ -32,58 +33,53 @@ namespace LocalMediaBrowser
 
         public AppleMotionEngine Motion { get; } = new();
 
-        // ───────── trạng thái công khai ─────────
         public Window? Window { get; private set; }
         public FrameworkElement? BackdropSource { get; private set; }
-        public GlassTier Tier { get; private set; } = GlassTier.Full;
+        public GlassTier Tier { get; private set; } = GlassTier.Blur;
         public bool HighContrast { get; private set; }
         public bool MotionReduced { get; private set; }
         public bool PointerInside { get; private set; }
 
-        /// <summary>True khi người dùng đang kéo thanh chia Split View hoặc thay đổi kích thước vùng web: tạm ngưng lấy mẫu &amp; cập nhật shader để tránh nghẽn Dispatcher.</summary>
+        /// <summary>True while dragging the Split View splitter or rapidly resizing the web host.</summary>
         public bool IsSuspended => _manualSuspendCount > 0 || _resizeSuspendActive;
 
         public event Action? TierChanged;
         public event Action<bool>? SuspensionChanged;
 
-        /// <summary>0 = kính tối, 1 = kính sáng (đã làm mượt).</summary>
-        public double Mode => _mode?.Current ?? 0.0;
-        public Point PointerWindow => new(_px.Current, _py.Current);
+        public double Mode => _mode?.Current ?? (_appTheme == AppThemeMode.LightSunriseOrange ? 1.0 : 0.0);
+        public Point PointerWindow => new(_px?.Current ?? 0, _py?.Current ?? 0);
+        public AppThemeMode CurrentAppTheme => _appTheme;
 
-        // ───────── bảng màu ─────────
-        private static readonly Color DarkTint = Color.FromRgb(0x0D, 0x14, 0x24);
-        private static readonly Color LightTint = Color.FromRgb(0xF4, 0xF7, 0xFC);
+        // ───────── Material Palette Constants ─────────
+        private static readonly Color DarkTint = Color.FromRgb(0x13, 0x1B, 0x2B);
+        private static readonly Color LightCoolTint = Color.FromRgb(0xF6, 0xF9, 0xFE);
+        private static readonly Color SunriseMilkyTint = Color.FromRgb(0xFF, 0xFC, 0xF8);
         private static readonly Color DarkFg = Color.FromRgb(0xF8, 0xFA, 0xFC);
-        private static readonly Color LightFg = Color.FromRgb(0x0B, 0x12, 0x20);
-        private const double DarkAlpha = 0.42;
-        private const double LightAlpha = 0.55;
+        private static readonly Color DarkMutedFg = Color.FromRgb(0xB6, 0xC2, 0xD2);
+        private static readonly Color LightFg = Color.FromRgb(0x1F, 0x18, 0x14);
+        private static readonly Color SunriseMutedFg = Color.FromRgb(0x5C, 0x4B, 0x40);
+        private static readonly Color DarkEdgeColor = Color.FromArgb(0x2C, 0xFF, 0xFF, 0xFF);
+        private static readonly Color SunriseEdgeColor = Color.FromArgb(0x34, 0xFF, 0x8A, 0x3D);
+        private const double DarkAlpha = 0.50;
+        private const double LightCoolAlpha = 0.58;
+        private const double SunriseMilkyAlpha = 0.68;
 
-        // ───────── nội bộ ─────────
+        private AppThemeMode _appTheme = AppThemeMode.DarkLiquidGlass;
         private readonly List<GlassSurface> _surfaces = new();
         private SpringScalar? _mode;
-        private SpringScalar _boost = null!;
-        private SpringScalar _px = null!;
-        private SpringScalar _py = null!;
-        private bool _lightMode;
-        private Color _lastAvg = Color.FromRgb(0x0A, 0x0E, 0x17);
-        private Color _bgEstimate = DarkTint;
+        private SpringScalar? _px;
+        private SpringScalar? _py;
+        private Color _lastAvg = Color.FromRgb(0x12, 0x19, 0x28);
         private ResourceDictionary? _resources;
 
-        private DispatcherTimer? _sampleTimer;
-        private long _activeUntilTick;
         private DispatcherTimer? _powerTimer;
         private DispatcherTimer? _resizeResumeTimer;
         private int _manualSuspendCount;
         private bool _resizeSuspendActive;
-
-        private GlassTier _perfCap = GlassTier.Full;
-        private TimeSpan _lastRenderTime;
-        private double _avgFrameMs = 16.7;
-        private int _badFrames;
-
-        private readonly RenderTargetBitmap _rtb = new(16, 16, 96, 96, PixelFormats.Pbgra32);
-        private readonly byte[] _buf = new byte[16 * 16 * 4];
-        private readonly VisualBrush _sampleBrush = new() { ViewboxUnits = BrushMappingMode.Absolute, Stretch = Stretch.Fill };
+        private bool _initialized;
+        private int _deferredProbeStarted;
+        private volatile bool _cachedTransparencyEnabled = true;
+        private volatile bool _cachedBatterySaver;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct SYSTEM_POWER_STATUS
@@ -97,15 +93,21 @@ namespace LocalMediaBrowser
 
         private GlassManager() { }
 
-        private bool _initialized;
+        // ════════════════════════ FAST NON-BLOCKING ATTACH & DEFERRED PROBE ════════════════════════
 
-        // ════════════════════════ KẾT NỐI ════════════════════════
-
+        /// <summary>
+        /// Fast startup attachment: sets up springs and initial theme tier without touching Registry or
+        /// running <c>D3DCompile</c> synchronously before <c>MainWindow</c>'s first rendered frame.
+        /// </summary>
         public void Attach(Window window, FrameworkElement backdropSource, ResourceDictionary resources)
         {
             Window = window;
             BackdropSource = backdropSource;
             _resources = resources;
+
+            HighContrast = SystemParameters.HighContrast;
+            MotionReduced = !SystemParameters.ClientAreaAnimation;
+            Tier = HighContrast ? GlassTier.Opaque : ((RenderCapability.Tier >> 16) < 1 ? GlassTier.Tint : GlassTier.Blur);
 
             if (!_initialized)
             {
@@ -113,70 +115,159 @@ namespace LocalMediaBrowser
 
                 _px = Motion.CreateSpring(0, SpringParameters.Gentle, _ => { });
                 _py = Motion.CreateSpring(0, SpringParameters.Gentle, _ => { });
+                _mode = Motion.CreateSpring(
+                    _appTheme == AppThemeMode.LightSunriseOrange ? 1.0 : 0.0,
+                    new SpringParameters(0.2, 1.0),
+                    _ => { },
+                    precision: 0.005);
 
-                // Làm mượt chế độ sáng/tối ~200ms (response 0.2, tới hạn)
-                _mode = Motion.CreateSpring(0, new SpringParameters(0.2, 1.0), _ => PublishPalette(), precision: 0.002);
-                _boost = Motion.CreateSpring(0, new SpringParameters(0.2, 1.0), _ => PublishPalette(), precision: 0.002);
+                SystemEvents.UserPreferenceChanged += (_, _) => StartDeferredHardwareProbe();
+                SystemEvents.PowerModeChanged += (_, _) => StartDeferredHardwareProbe();
 
-                SystemEvents.UserPreferenceChanged += (_, _) => Application.Current?.Dispatcher.BeginInvoke(Recompute);
-                SystemEvents.PowerModeChanged += (_, _) => Application.Current?.Dispatcher.BeginInvoke(Recompute);
-
-                _powerTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(15) };
-                _powerTimer.Tick += (_, _) => Recompute();
+                _powerTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(30) };
+                _powerTimer.Tick += (_, _) => RefreshPowerStateOffThread();
                 _powerTimer.Start();
-
-                CompositionTarget.Rendering += OnRendering;
             }
 
             window.PreviewMouseMove += (_, e) =>
             {
+                if (_surfaces.Count == 0) return; // Zero work when no glass menu/sidebar is open
                 if (!ReferenceEquals(Window, window)) Window = window;
                 Point p = e.GetPosition(window);
                 if (!PointerInside)
                 {
                     PointerInside = true;
-                    _px.Snap(p.X); _py.Snap(p.Y);
+                    _px?.Snap(p.X);
+                    _py?.Snap(p.Y);
                 }
-                _px.SetTarget(p.X, SpringParameters.Gentle);
-                _py.SetTarget(p.Y, SpringParameters.Gentle);
+                _px?.SetTarget(p.X, SpringParameters.Gentle);
+                _py?.SetTarget(p.Y, SpringParameters.Gentle);
             };
+
             window.MouseLeave += (_, _) =>
             {
                 if (ReferenceEquals(Window, window)) PointerInside = false;
             };
 
-            Recompute();
             PublishPalette();
-            Poke();
         }
 
-        /// <summary>Cập nhật nguồn lấy mẫu nền khi người dùng chuyển thẻ (trỏ tới WebView2CompositionControl đang hiển thị).</summary>
+        /// <summary>
+        /// Reads OS transparency/battery settings and warms up cached PS 3.0 HLSL bytecode on a background thread
+        /// after <c>MainWindow</c>'s first frame has already rendered.
+        /// </summary>
+        public void StartDeferredHardwareProbe()
+        {
+            if (Interlocked.Exchange(ref _deferredProbeStarted, 1) != 0)
+            {
+                RefreshPowerStateOffThread();
+                return;
+            }
+
+            _ = Task.Run(() =>
+            {
+                _cachedTransparencyEnabled = ReadTransparencyEnabled();
+                _cachedBatterySaver = ReadBatterySaver();
+                LiquidGlassEffect.WarmupBytecodeCacheInBackground();
+
+                Application.Current?.Dispatcher.BeginInvoke(
+                    DispatcherPriority.Background,
+                    new Action(ApplyProbedCapabilitiesOnUiThread));
+            });
+        }
+
+        private void RefreshPowerStateOffThread()
+        {
+            _ = Task.Run(() =>
+            {
+                bool trans = ReadTransparencyEnabled();
+                bool saver = ReadBatterySaver();
+                if (trans != _cachedTransparencyEnabled || saver != _cachedBatterySaver)
+                {
+                    _cachedTransparencyEnabled = trans;
+                    _cachedBatterySaver = saver;
+                    Application.Current?.Dispatcher.BeginInvoke(
+                        DispatcherPriority.Background,
+                        new Action(ApplyProbedCapabilitiesOnUiThread));
+                }
+            });
+        }
+
+        private void ApplyProbedCapabilitiesOnUiThread()
+        {
+            HighContrast = SystemParameters.HighContrast;
+            MotionReduced = !SystemParameters.ClientAreaAnimation;
+
+            GlassTier next;
+            if (HighContrast || !_cachedTransparencyEnabled)
+                next = GlassTier.Opaque;
+            else if ((RenderCapability.Tier >> 16) < 1 || _cachedBatterySaver)
+                next = GlassTier.Tint;
+            else if (LiquidGlassEffect.IsBytecodeReady(true) && LiquidGlassEffect.IsAvailable(true))
+                next = GlassTier.Full;
+            else if (LiquidGlassEffect.IsBytecodeReady(false) && LiquidGlassEffect.IsAvailable(false))
+                next = GlassTier.Lite;
+            else
+                next = GlassTier.Blur;
+
+            bool changed = next != Tier;
+            Tier = next;
+            PublishPalette();
+            if (changed) TierChanged?.Invoke();
+        }
+
+        public void Recompute() => StartDeferredHardwareProbe();
+
         public void SetBackdropSource(FrameworkElement? backdropSource)
         {
             if (ReferenceEquals(BackdropSource, backdropSource)) return;
             BackdropSource = backdropSource;
-            Poke();
+            LocalMediaBrowser.Core.UI.GlassBackdropCapturer.ClearShortCache();
         }
 
-        /// <summary>Đồng bộ lại cửa sổ, nguồn nền và bảng màu khi chuyển tiêu điểm giữa cửa sổ chính và cửa sổ riêng tư.</summary>
         public void ActivateWindow(Window window, FrameworkElement? backdropSource, ResourceDictionary resources)
         {
             Window = window;
             if (backdropSource != null) BackdropSource = backdropSource;
             _resources = resources;
             PublishPalette();
-            Poke();
+        }
+
+        public void ApplyAppTheme(AppThemeMode theme)
+        {
+            _appTheme = theme;
+            LocalMediaBrowser.Core.UI.GlassBackdropCapturer.ClearShortCache();
+
+            if (_appTheme == AppThemeMode.LightSunriseOrange)
+            {
+                _lastAvg = Color.FromRgb(0xFF, 0xF9, 0xF5);
+                _mode?.SetTarget(1.0, new SpringParameters(0.18, 1.0));
+            }
+            else
+            {
+                _lastAvg = Color.FromRgb(0x12, 0x19, 0x28);
+                _mode?.SetTarget(0.0, new SpringParameters(0.18, 1.0));
+            }
+
+            PublishPalette();
+            TierChanged?.Invoke();
         }
 
         public void Register(GlassSurface s)
         {
             if (!_surfaces.Contains(s)) _surfaces.Add(s);
-            Poke();
         }
 
-        public void Unregister(GlassSurface s) => _surfaces.Remove(s);
+        public void Unregister(GlassSurface s)
+        {
+            _surfaces.Remove(s);
+            if (_surfaces.Count == 0)
+            {
+                LocalMediaBrowser.Core.UI.GlassBackdropCapturer.ClearShortCache();
+            }
+        }
 
-        /// <summary>Tạm ngưng / khôi phục toàn bộ lấy mẫu nền &amp; cập nhật GlassSurface (dùng khi kéo splitter hoặc khởi tạo Split View).</summary>
+        /// <summary>Suspends / resumes GlassSurface layout &amp; geometry recalculations during Split View drag.</summary>
         public void SetSuspended(bool suspended)
         {
             bool before = IsSuspended;
@@ -184,7 +275,7 @@ namespace LocalMediaBrowser
             ApplySuspensionChange(before);
         }
 
-        /// <summary>Tạm ngưng ngắn hạn trong lúc sự kiện SizeChanged dồn dập (tự khôi phục sau 120ms ngừng kéo).</summary>
+        /// <summary>Short-lived suspension while rapid SizeChanged events stream in (auto-resumes 120ms after drag ends).</summary>
         public void NotifyLayoutResizing()
         {
             bool before = IsSuspended;
@@ -212,33 +303,13 @@ namespace LocalMediaBrowser
         {
             bool now = IsSuspended;
             if (now == wasSuspended) return;
-
-            if (now)
-            {
-                _sampleTimer?.Stop();
-            }
-            else
-            {
-                Poke();
-            }
-
             SuspensionChanged?.Invoke(now);
         }
 
-        /// <summary>Báo có chuyển động/cuộn/hoạt ảnh: bật lấy mẫu độ sáng trong ~1.2s kế tiếp.</summary>
         public void Poke()
         {
-            _activeUntilTick = Environment.TickCount64 + 1200;
-            if (IsSuspended) return;
-            if (_sampleTimer == null)
-            {
-                _sampleTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(50) };   // 20 Hz
-                _sampleTimer.Tick += (_, _) => SampleTick();
-            }
-            if (!_sampleTimer.IsEnabled) _sampleTimer.Start();
+            // No continuous background sampling timer needed: backdrop snapshots are captured one-shot on menu open.
         }
-
-        // ════════════════════════ TIER: TRỢ NĂNG / PIN / HIỆU NĂNG ════════════════════════
 
         private static bool ReadTransparencyEnabled()
         {
@@ -258,112 +329,7 @@ namespace LocalMediaBrowser
             catch { return false; }
         }
 
-        public void Recompute()
-        {
-            HighContrast = SystemParameters.HighContrast;
-            MotionReduced = !SystemParameters.ClientAreaAnimation;
-
-            GlassTier t;
-            if (HighContrast || !ReadTransparencyEnabled()) t = GlassTier.Opaque;
-            else if ((RenderCapability.Tier >> 16) < 1 || ReadBatterySaver()) t = GlassTier.Tint;
-            else if (LiquidGlassEffect.IsAvailable(true)) t = GlassTier.Full;
-            else if (LiquidGlassEffect.IsAvailable(false)) t = GlassTier.Lite;
-            else t = GlassTier.Blur;
-
-            if (t > _perfCap) t = _perfCap;
-            if (t == GlassTier.Lite && !LiquidGlassEffect.IsAvailable(false)) t = GlassTier.Blur;
-
-            bool changed = t != Tier;
-            Tier = t;
-            PublishPalette();
-            if (changed) TierChanged?.Invoke();
-        }
-
-        /// <summary>Bộ giám sát hiệu năng: kéo tier xuống nếu khung hình kéo dài quá ngân sách khi kính đang hiển thị.</summary>
-        private void OnRendering(object? sender, EventArgs e)
-        {
-            if (e is not RenderingEventArgs ra) return;
-
-            double dt = (ra.RenderingTime - _lastRenderTime).TotalMilliseconds;
-            _lastRenderTime = ra.RenderingTime;
-
-            if (IsSuspended || _surfaces.Count == 0 || Tier < GlassTier.Lite || dt <= 0 || dt > 120) { _badFrames = 0; return; }
-
-            _avgFrameMs = _avgFrameMs * 0.95 + dt * 0.05;
-            _badFrames = _avgFrameMs > 22.0 ? _badFrames + 1 : Math.Max(0, _badFrames - 1);
-
-            if (_badFrames > 120)
-            {
-                _badFrames = 0;
-                _perfCap = Tier == GlassTier.Full ? GlassTier.Lite : GlassTier.Blur;
-                Recompute();
-            }
-        }
-
-        // ════════════════════════ LẤY MẪU ĐỘ SÁNG NỀN ════════════════════════
-
-        private void SampleTick()
-        {
-            if (IsSuspended || Environment.TickCount64 > _activeUntilTick || Tier < GlassTier.Blur)
-            {
-                _sampleTimer?.Stop();           // rảnh hoặc đang tạm ngưng -> dừng timer
-                return;
-            }
-
-            var src = BackdropSource;
-            if (src == null || src.ActualWidth < 2 || src.ActualHeight < 2) return;
-
-            double sumR = 0, sumG = 0, sumB = 0, sumArea = 0;
-            foreach (var s in _surfaces.Where(s => s.IsVisible && s.ActualWidth > 4))
-            {
-                if (!s.TryGetBackdropRegion(src, out Rect region)) continue;
-                if (!TrySample(src, region, out Color c)) continue;
-
-                double area = Math.Max(1, region.Width * region.Height);
-                sumR += c.R * area; sumG += c.G * area; sumB += c.B * area; sumArea += area;
-            }
-            if (sumArea <= 0) return;
-
-            Evaluate(Color.FromRgb((byte)(sumR / sumArea), (byte)(sumG / sumArea), (byte)(sumB / sumArea)));
-        }
-
-        private bool TrySample(FrameworkElement src, Rect region, out Color avg)
-        {
-            avg = default;
-            region.Intersect(new Rect(0, 0, src.ActualWidth, src.ActualHeight));
-            if (region.IsEmpty || region.Width < 2 || region.Height < 2) return false;
-
-            try
-            {
-                _sampleBrush.Visual = src;
-                _sampleBrush.Viewbox = region;
-
-                var dv = new DrawingVisual();
-                using (var dc = dv.RenderOpen())
-                    dc.DrawRectangle(_sampleBrush, null, new Rect(0, 0, 16, 16));
-
-                _rtb.Clear();
-                _rtb.Render(dv);
-                _rtb.CopyPixels(_buf, 16 * 4, 0);
-            }
-            catch { return false; }
-
-            const int n = 16 * 16;
-            double r = 0, g = 0, b = 0, a = 0;
-            for (int i = 0; i < _buf.Length; i += 4)
-            {
-                b += _buf[i]; g += _buf[i + 1]; r += _buf[i + 2]; a += _buf[i + 3];
-            }
-
-            if (a < n * 255 * 0.25) return false;     // chưa có nội dung hợp lệ (ví dụ trang chưa vẽ)
-
-            double miss = (n * 255.0 - a) / 255.0;     // phần điểm ảnh trống -> coi như nền tối
-            r = (r + 0x0A * miss) / n; g = (g + 0x0E * miss) / n; b = (b + 0x17 * miss) / n;
-            avg = Color.FromRgb((byte)Math.Clamp(r, 0, 255), (byte)Math.Clamp(g, 0, 255), (byte)Math.Clamp(b, 0, 255));
-            return true;
-        }
-
-        // ════════════════════════ THÍCH ỨNG + TƯƠNG PHẢN WCAG ════════════════════════
+        // ════════════════════════ WCAG UTILITIES & MATERIAL QUERIES ════════════════════════
 
         private static double Lin(double c)
         {
@@ -385,65 +351,53 @@ namespace LocalMediaBrowser
             (byte)Math.Round(a.G + (b.G - a.G) * t),
             (byte)Math.Round(a.B + (b.B - a.B) * t));
 
-        private void Evaluate(Color avg)
-        {
-            _lastAvg = avg;
-            double L = RelativeLuminance(avg);
-
-            // Trễ (hysteresis) để không nhấp nháy sáng/tối quanh ngưỡng
-            _lightMode = _lightMode ? L > 0.40 : L > 0.60;
-
-            Color tint = _lightMode ? LightTint : DarkTint;
-            Color fg = _lightMode ? LightFg : DarkFg;
-            double baseA = _lightMode ? LightAlpha : DarkAlpha;
-            double a = baseA;
-
-            // Ép chữ >= 4.5:1: tăng độ đục của tint cho tới khi đạt (tối đa 0.92)
-            Color bg = Mix(avg, tint, a);
-            while (ContrastRatio(fg, bg) < 4.5 && a < 0.92)
-            {
-                a += 0.05;
-                bg = Mix(avg, tint, a);
-            }
-            _bgEstimate = bg;
-
-            _mode!.SetTarget(_lightMode ? 1.0 : 0.0, new SpringParameters(0.2, 1.0));
-            _boost.SetTarget(a - baseA, new SpringParameters(0.2, 1.0));
-        }
-
-        // ════════════════════════ TRUY VẤN CHO GlassSurface ════════════════════════
-
-        public Point4D TintDarkVec
-        {
-            get
-            {
-                double boost = _boost.Current * (1.0 - Math.Clamp(Mode, 0, 1));
-                return new Point4D(DarkTint.R / 255.0, DarkTint.G / 255.0, DarkTint.B / 255.0, DarkAlpha + boost);
-            }
-        }
+        public Point4D TintDarkVec =>
+            new(DarkTint.R / 255.0, DarkTint.G / 255.0, DarkTint.B / 255.0, DarkAlpha);
 
         public Point4D TintLightVec
         {
             get
             {
-                double boost = _boost.Current * Math.Clamp(Mode, 0, 1);
-                return new Point4D(LightTint.R / 255.0, LightTint.G / 255.0, LightTint.B / 255.0, LightAlpha + boost);
+                bool sunrise = _appTheme == AppThemeMode.LightSunriseOrange;
+                Color c = sunrise ? SunriseMilkyTint : LightCoolTint;
+                double a = sunrise ? SunriseMilkyAlpha : LightCoolAlpha;
+                return new Point4D(c.R / 255.0, c.G / 255.0, c.B / 255.0, a);
             }
         }
+
+        public Point4D SpecularSheenVec => _appTheme == AppThemeMode.LightSunriseOrange
+            ? new Point4D(1.0, 0.92, 0.85, 1.0)
+            : new Point4D(0.96, 0.98, 1.0, 1.0);
+
+        public Color ShadowToneColor => _appTheme == AppThemeMode.LightSunriseOrange
+            ? Color.FromRgb(0x5A, 0x2E, 0x0E)
+            : Colors.Black;
+
+        public double ShadowOpacityScale => _appTheme == AppThemeMode.LightSunriseOrange ? 0.34 : 1.0;
 
         public Color SolidColor()
         {
             if (HighContrast) return SystemColors.WindowColor;
-            return Mix(Color.FromRgb(0x10, 0x18, 0x27), Color.FromRgb(0xF1, 0xF5, 0xFA), Math.Clamp(Mode, 0, 1));
+            if (_appTheme == AppThemeMode.LightSunriseOrange)
+                return Color.FromRgb(0xFF, 0xFB, 0xF7);
+            return Color.FromRgb(0x14, 0x1C, 0x2D);
         }
 
-        public Color BaseFallback() => Mix(Color.FromRgb(0x0A, 0x0E, 0x17), _lastAvg, 0.35);
+        public Color BaseFallback() => _appTheme == AppThemeMode.LightSunriseOrange
+            ? Mix(Color.FromRgb(0xFF, 0xF9, 0xF5), _lastAvg, 0.25)
+            : Mix(Color.FromRgb(0x12, 0x19, 0x28), _lastAvg, 0.35);
 
-        // ════════════════════════ BẢNG MÀU CHỮ (DynamicResource) ════════════════════════
+        private static SolidColorBrush CreateFrozenBrush(Color c)
+        {
+            var b = new SolidColorBrush(c);
+            b.Freeze();
+            return b;
+        }
 
         private void PublishPalette()
         {
-            if (_resources == null) return;
+            var targetDict = Application.Current?.Resources ?? _resources;
+            if (targetDict == null) return;
 
             Color fg, muted, border;
             if (HighContrast)
@@ -452,23 +406,33 @@ namespace LocalMediaBrowser
                 muted = SystemColors.GrayTextColor;
                 border = SystemColors.WindowTextColor;
             }
+            else if (_appTheme == AppThemeMode.LightSunriseOrange)
+            {
+                fg = LightFg;
+                muted = SunriseMutedFg;
+                border = SunriseEdgeColor;
+            }
             else
             {
-                // Hai đầu mút đều đạt AA nên chỉ đổi màu theo ngưỡng, lerp rất nhanh để không có khung "xám giữa".
-                bool light = Mode > 0.5;
-                fg = light ? LightFg : DarkFg;
-                Color bg = Tier <= GlassTier.Tint ? SolidColor() : _bgEstimate;
-
-                muted = Mix(fg, bg, 0.28);
-                if (ContrastRatio(muted, bg) < 4.5) muted = Mix(fg, bg, 0.14);
-                if (ContrastRatio(muted, bg) < 3.0) muted = fg;
-
-                border = light ? Color.FromArgb(0x55, 0x00, 0x00, 0x00) : Color.FromArgb(0x55, 0xFF, 0xFF, 0xFF);
+                fg = DarkFg;
+                muted = DarkMutedFg;
+                border = DarkEdgeColor;
             }
 
-            _resources["GlassFg"] = new SolidColorBrush(fg);
-            _resources["GlassFgMuted"] = new SolidColorBrush(muted);
-            _resources["GlassEdge"] = new SolidColorBrush(border);
+            var fgBrush = CreateFrozenBrush(fg);
+            var mutedBrush = CreateFrozenBrush(muted);
+            var edgeBrush = CreateFrozenBrush(border);
+
+            targetDict["GlassFg"] = fgBrush;
+            targetDict["GlassFgMuted"] = mutedBrush;
+            targetDict["GlassEdge"] = edgeBrush;
+
+            if (_resources != null && !ReferenceEquals(_resources, targetDict))
+            {
+                _resources["GlassFg"] = fgBrush;
+                _resources["GlassFgMuted"] = mutedBrush;
+                _resources["GlassEdge"] = edgeBrush;
+            }
         }
     }
 }

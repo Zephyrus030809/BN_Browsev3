@@ -1,0 +1,36 @@
+[package]
+name = "bn_adblock_ffi"
+version = "0.1.0"
+edition = "2024"
+description = "C-ABI FFI wrapper around brave/adblock-rust for BN_Browse (.NET 8 WPF + WebView2)"
+license = "MPL-2.0"
+
+[lib]
+name = "bn_adblock"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Features configured per BN_Browse architecture:
+# - embedded-domain-resolver: kept
+# - full-regex-handling: kept
+# - resource-assembler: enabled
+# - css-validation: enabled
+# - content-blocking: disabled
+# - single-thread: disabled (Engine is statically verified Send + Sync)
+adblock = { version = "0.14.0", default-features = false, features = [
+    "embedded-domain-resolver",
+    "full-regex-handling",
+    "resource-assembler",
+    "css-validation",
+] }
+base64 = "0.23"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+# Keep unwind so std::panic::catch_unwind at extern "C" boundaries never aborts the WPF process.
+panic = "unwind"

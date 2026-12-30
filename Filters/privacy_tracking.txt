@@ -1,0 +1,49 @@
+[Adblock Plus 2.0]
+! Title: Aurelius — EasyPrivacy, uBO Privacy & URL Tracking Stripper (Layer 2: Privacy)
+! Description: Blocks third-party trackers, beacons, fingerprinting scripts, and strips URL tracking parameters ($removeparam)
+
+! --- URL Tracking Parameter Stripping ($removeparam) ---
+*$removeparam=utm_source
+*$removeparam=utm_medium
+*$removeparam=utm_campaign
+*$removeparam=utm_term
+*$removeparam=utm_content
+*$removeparam=utm_id
+*$removeparam=fbclid
+*$removeparam=gclid
+*$removeparam=dclid
+*$removeparam=msclkid
+*$removeparam=twclid
+*$removeparam=ttclid
+*$removeparam=yclid
+*$removeparam=mc_eid
+*$removeparam=igshid
+*$removeparam=_hsenc
+*$removeparam=_hsmi
+*$removeparam=mkt_tok
+*$removeparam=oly_anon_id
+*$removeparam=oly_enc_id
+*$removeparam=vero_id
+
+! --- Analytics, Telemetry & Fingerprinting Trackers ---
+||google-analytics.com/analytics.js$script,redirect=google-analytics_analytics.js
+||google-analytics.com/collect^$ping,xhr,image,third-party
+||analytics.google.com/g/collect^$ping,xhr,third-party
+||stats.g.doubleclick.net^$third-party
+||scorecardresearch.com^$third-party
+||quantserve.com^$third-party
+||hotjar.com^$third-party
+||clarity.ms^$third-party
+||mc.yandex.ru^$third-party
+||connect.facebook.net/*/fbevents.js$script,redirect=noop.js,third-party
+||facebook.com/tr/$image,ping,xhr,third-party
+||bat.bing.com^$third-party
+||analytics.tiktok.com^$third-party
+||ads-twitter.com^$third-party
+||demdex.net^$third-party
+||bluekai.com^$third-party
+||tapad.com^$third-party
+||krxd.net^$third-party
+||segment.io/v1/$xhr,ping,third-party
+||mixpanel.com/track^$xhr,ping,third-party
+||amplitude.com/2/httpapi^$xhr,ping,third-party

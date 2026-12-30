@@ -1,0 +1,3 @@
+[Adblock Plus 2.0]
+! Title: Aurelius — User Custom Rules (Layer 6: Custom)
+! Add one Adblock/uBO or Hosts rule per line (e.g. ||example-ads.com^ or example.com##.banner)

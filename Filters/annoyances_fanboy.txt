@@ -1,0 +1,12 @@
+[Adblock Plus 2.0]
+! Title: Aurelius — Fanboy's Annoyances (Layer 5a: Annoyances — Independently Toggleable)
+! Description: Hides floating newsletter modals, push-notification nags, app-download bars, and sticky social widgets
+
+##.newsletter-popup, .newsletter-modal, #newsletter-modal, #subscribe-modal
+##.onesignal-slidedown-container, #onesignal-bell-container, .pushcrew-chrome-style-notification
+##.smartbanner, #smartbanner, .app-download-banner, .open-in-app-banner
+##.floating-share-bar, .addthis-smartlayers, .sharethis-sticky-share-buttons
+||cdn.onesignal.com/sdks/OneSignalSDK.js$script,third-party
+||pushengage.com^$script,third-party
+|| Subscribers.com^$script,third-party
+||sumo.com^$script,third-party

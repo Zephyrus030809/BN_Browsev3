@@ -5,7 +5,12 @@
 		<UseWPF>true</UseWPF>
 		<LangVersion>latest</LangVersion>
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-		<AssemblyName>BN_Browse</AssemblyName>
+		<RootNamespace>LocalMediaBrowser</RootNamespace>
+		<AssemblyName>Aurelius</AssemblyName>
+		<Product>Aurelius</Product>
+		<Title>Aurelius</Title>
+		<Company>Aurelius</Company>
+		<Description>Aurelius Web &amp; Media Browser</Description>
 		<ApplicationIcon>Assets\app.ico</ApplicationIcon>
 		<ErrorOnDuplicatePublishOutputFiles>false</ErrorOnDuplicatePublishOutputFiles>
 	</PropertyGroup>
@@ -25,6 +30,22 @@
 			<CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
 		</None>
 		<None Update="Tools\yt-dlp.exe">
+			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+			<CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+		</None>
+		<None Update="Tools\deno.exe" Condition="Exists('Tools\deno.exe')">
+			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+			<CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+		</None>
+		<None Update="Tools\bn_adblock.dll" Condition="Exists('Tools\bn_adblock.dll')">
+			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+			<CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+		</None>
+		<None Update="Tools\Extensions\**\*">
+			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+			<CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+		</None>
+		<None Update="Filters\*.txt">
 			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
 			<CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
 		</None>

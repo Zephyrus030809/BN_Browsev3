@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using LocalMediaBrowser.Core.Configuration;
 
 namespace LocalMediaBrowser
 {
@@ -16,9 +17,7 @@ namespace LocalMediaBrowser
         public string ToolsDirectory { get; }
         public string FfmpegPath => _ffmpegPath;
 
-        private static readonly string LogPath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "BN_Browse", "ffmpeg_errors.log");
+        private static string LogPath => AureliusPaths.FfmpegErrorLogFilePath;
 
         public MediaProcessor()
         {

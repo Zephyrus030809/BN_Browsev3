@@ -12,6 +12,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using LocalMediaBrowser.Core.Configuration;
 using System.Xml.Linq;
 
 namespace LocalMediaBrowser
@@ -25,6 +26,27 @@ namespace LocalMediaBrowser
         public long Bandwidth { get; set; }
     }
 
+    public sealed class YtDlpDownloadException : Exception
+    {
+        public string ShortLabel { get; }
+        public string FullErrorLog { get; }
+        public bool SuggestsUpdate { get; }
+        public bool IsUnsupportedUrl { get; }
+
+        public YtDlpDownloadException(
+            string shortLabel,
+            string fullErrorLog,
+            bool suggestsUpdate = true,
+            bool isUnsupportedUrl = false)
+            : base(shortLabel)
+        {
+            ShortLabel = shortLabel;
+            FullErrorLog = fullErrorLog;
+            SuggestsUpdate = suggestsUpdate;
+            IsUnsupportedUrl = isUnsupportedUrl;
+        }
+    }
+
     public class HlsAndMultiThreadDownloader
     {
         private readonly DatabaseManager _db;
@@ -33,6 +55,10 @@ namespace LocalMediaBrowser
         private const int MaxConcurrentThreads = 8;
         private const int MaxRetries = 3;
 
+        private static readonly object NodeDetectLock = new();
+        private static bool _nodeRuntimeChecked;
+        private static string? _cachedNodeRuntimeSpec;
+
         private static readonly HashSet<string> SkippedRequestHeaders = new(StringComparer.OrdinalIgnoreCase)
         {
             "Range", "Host", "Content-Length", "Accept-Encoding", "Connection", "Transfer-Encoding", "Expect"
@@ -40,6 +66,14 @@ namespace LocalMediaBrowser
 
         private static readonly Regex YtDlpProgressRegex = new(
             @"\[download\]\s+(?<pct>\d+(?:\.\d+)?)%(?:\s+of\s+~?(?<size>\S+))?(?:\s+at\s+(?<speed>\S+))?",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static readonly Regex FfmpegDurationRegex = new(
+            @"Duration:\s*(?<h>\d{2}):(?<m>\d{2}):(?<s>\d{2}(?:\.\d+)?)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static readonly Regex FfmpegTimeRegex = new(
+            @"time=(?<h>\d{2}):(?<m>\d{2}):(?<s>\d{2}(?:\.\d+)?)",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         public HlsAndMultiThreadDownloader(DatabaseManager db, MediaProcessor mediaProcessor)
@@ -59,10 +93,206 @@ namespace LocalMediaBrowser
             string bundled = Path.Combine(_mediaProcessor.ToolsDirectory, "yt-dlp.exe");
             if (File.Exists(bundled)) return bundled;
 
-            string localAppData = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "BN_Browse", "Tools", "yt-dlp.exe");
+            string localAppData = Path.Combine(AureliusPaths.ToolsAppDataDir, "yt-dlp.exe");
             return localAppData;
+        }
+
+        public string? ResolveDenoPath()
+        {
+            string bundled = Path.Combine(_mediaProcessor.ToolsDirectory, "deno.exe");
+            if (File.Exists(bundled)) return bundled;
+
+            string localAppData = Path.Combine(AureliusPaths.ToolsAppDataDir, "deno.exe");
+            if (File.Exists(localAppData)) return localAppData;
+
+            return null;
+        }
+
+        /// <summary>Kiểm tra máy có cài sẵn Node.js >= 22 để làm JS runtime dự phòng cho YouTube EJS khi không có Tools\deno.exe.</summary>
+        private static string? TryDetectNode22RuntimeSpec()
+        {
+            lock (NodeDetectLock)
+            {
+                if (_nodeRuntimeChecked) return _cachedNodeRuntimeSpec;
+                _nodeRuntimeChecked = true;
+
+                string[] candidates =
+                {
+                    "node",
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe")
+                };
+
+                foreach (var candidate in candidates)
+                {
+                    if (candidate != "node" && !File.Exists(candidate)) continue;
+
+                    try
+                    {
+                        var psi = new ProcessStartInfo
+                        {
+                            FileName = candidate,
+                            Arguments = "--version",
+                            UseShellExecute = false,
+                            CreateNoWindow = true,
+                            RedirectStandardOutput = true,
+                            RedirectStandardError = true
+                        };
+
+                        using var proc = Process.Start(psi);
+                        if (proc == null) continue;
+
+                        string output = proc.StandardOutput.ReadToEnd().Trim();
+                        if (!proc.WaitForExit(1500))
+                        {
+                            try { proc.Kill(); } catch { }
+                            continue;
+                        }
+
+                        if (proc.ExitCode == 0 && output.StartsWith("v", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string majorPart = output[1..].Split('.')[0];
+                            if (int.TryParse(majorPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out int major) && major >= 22)
+                            {
+                                _cachedNodeRuntimeSpec = candidate == "node" ? "node" : $"node:{candidate}";
+                                return _cachedNodeRuntimeSpec;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Bỏ qua nếu máy chưa cài Node.js
+                    }
+                }
+
+                _cachedNodeRuntimeSpec = null;
+                return null;
+            }
+        }
+
+        public static (string shortLabel, string fullLog, bool suggestsUpdate) ClassifyExceptionForToolbar(Exception ex)
+        {
+            if (ex is YtDlpDownloadException yex)
+                return (yex.ShortLabel, yex.FullErrorLog, yex.SuggestsUpdate);
+
+            if (ex is HttpRequestException hre)
+            {
+                string code = hre.StatusCode.HasValue ? $"HTTP {(int)hre.StatusCode.Value}" : "Network error";
+                return ($"{code} download error", hre.ToString(), false);
+            }
+
+            if (ex is FileNotFoundException fnf)
+                return ("Missing FFmpeg / tool", fnf.Message, false);
+
+            return ("Download failed", ex.ToString(), false);
+        }
+
+        private static (string shortLabel, bool suggestsUpdate) ClassifyYtDlpStderr(string stderr, string url)
+        {
+            if (string.IsNullOrWhiteSpace(stderr))
+                return ("yt-dlp download error", true);
+
+            if (stderr.Contains("Requested format is not available", StringComparison.OrdinalIgnoreCase) ||
+                stderr.Contains("format is not available", StringComparison.OrdinalIgnoreCase) ||
+                stderr.Contains("Only images are available", StringComparison.OrdinalIgnoreCase) ||
+                stderr.Contains("No video formats found", StringComparison.OrdinalIgnoreCase))
+                return ("yt-dlp format error", true);
+
+            if (stderr.Contains("js-runtimes", StringComparison.OrdinalIgnoreCase) ||
+                stderr.Contains("JavaScript runtime", StringComparison.OrdinalIgnoreCase) ||
+                stderr.Contains("ejs", StringComparison.OrdinalIgnoreCase) ||
+                stderr.Contains("challenge solver", StringComparison.OrdinalIgnoreCase))
+                return ("JS runtime / EJS error", true);
+
+            if (stderr.Contains("Signature extraction failed", StringComparison.OrdinalIgnoreCase) ||
+                stderr.Contains("nsig extraction failed", StringComparison.OrdinalIgnoreCase) ||
+                stderr.Contains("Unable to extract", StringComparison.OrdinalIgnoreCase) ||
+                stderr.Contains("Precondition check failed", StringComparison.OrdinalIgnoreCase) ||
+                stderr.Contains("Deprecated Feature", StringComparison.OrdinalIgnoreCase) ||
+                stderr.Contains("PO Token", StringComparison.OrdinalIgnoreCase) ||
+                stderr.Contains("Reload the page", StringComparison.OrdinalIgnoreCase))
+                return ("yt-dlp update required", true);
+
+            if (stderr.Contains("Sign in to confirm", StringComparison.OrdinalIgnoreCase) ||
+                stderr.Contains("Private video", StringComparison.OrdinalIgnoreCase) ||
+                stderr.Contains("members-only", StringComparison.OrdinalIgnoreCase) ||
+                stderr.Contains("age-restricted", StringComparison.OrdinalIgnoreCase) ||
+                stderr.Contains("login required", StringComparison.OrdinalIgnoreCase))
+                return ("Sign-in / cookie error", false);
+
+            if (stderr.Contains("HTTP Error 403", StringComparison.OrdinalIgnoreCase))
+            {
+                bool isYt = url.Contains("youtube.com", StringComparison.OrdinalIgnoreCase) ||
+                            url.Contains("youtu.be", StringComparison.OrdinalIgnoreCase);
+                return isYt ? ("yt-dlp update required", true) : ("HTTP 403 access denied", false);
+            }
+
+            if (stderr.Contains("Unsupported URL", StringComparison.OrdinalIgnoreCase))
+                return ("Unsupported video URL", false);
+
+            if (stderr.Contains("timed out", StringComparison.OrdinalIgnoreCase) ||
+                stderr.Contains("Unable to download webpage", StringComparison.OrdinalIgnoreCase) ||
+                stderr.Contains("getaddrinfo failed", StringComparison.OrdinalIgnoreCase) ||
+                stderr.Contains("Connection reset", StringComparison.OrdinalIgnoreCase))
+                return ("Network connection error", false);
+
+            if (stderr.Contains("ffmpeg", StringComparison.OrdinalIgnoreCase) ||
+                stderr.Contains("Postprocessing", StringComparison.OrdinalIgnoreCase))
+                return ("FFmpeg muxing error", false);
+
+            bool isYouTubeUrl = url.Contains("youtube.com", StringComparison.OrdinalIgnoreCase) ||
+                                url.Contains("youtu.be", StringComparison.OrdinalIgnoreCase);
+            return isYouTubeUrl ? ("yt-dlp update required", true) : ("yt-dlp download error", true);
+        }
+
+        public async Task<(bool success, string shortMessage, string fullLog)> UpdateYtDlpAsync(CancellationToken ct = default)
+        {
+            string ytDlpPath = ResolveYtDlpPath();
+            if (!File.Exists(ytDlpPath))
+            {
+                var dummyProgress = new Progress<(double, string)>();
+                ytDlpPath = await EnsureYtDlpBinaryAsync(dummyProgress, ct);
+                return (true, "yt-dlp installed", $"Downloaded latest yt-dlp.exe to: {ytDlpPath}");
+            }
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = ytDlpPath,
+                Arguments = "-U",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+
+            using var proc = new Process { StartInfo = psi };
+            proc.Start();
+
+            using var reg = ct.Register(() =>
+            {
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+            });
+
+            Task<string> outTask = proc.StandardOutput.ReadToEndAsync(ct);
+            Task<string> errTask = proc.StandardError.ReadToEndAsync(ct);
+            await proc.WaitForExitAsync(ct);
+
+            string stdOut = (await outTask).Trim();
+            string stdErr = (await errTask).Trim();
+            string combined = string.Join(Environment.NewLine,
+                new[] { stdOut, stdErr }.Where(s => !string.IsNullOrWhiteSpace(s)));
+
+            MediaProcessor.Log($"[yt-dlp -U] Exit={proc.ExitCode} | {combined}");
+
+            if (proc.ExitCode == 0)
+            {
+                if (combined.Contains("up to date", StringComparison.OrdinalIgnoreCase))
+                    return (true, "yt-dlp is up to date", combined);
+                return (true, "yt-dlp updated", combined);
+            }
+
+            return (false, "yt-dlp -U failed", string.IsNullOrWhiteSpace(combined) ? $"Exit code {proc.ExitCode}" : combined);
         }
 
         private HttpRequestMessage CreateRequest(HttpMethod method, string url, Dictionary<string, string> headers)
@@ -330,13 +560,19 @@ namespace LocalMediaBrowser
 
             try
             {
-                if (task.UseYtDlp || task.IsMpd)
-                {
-                    await ProcessYtDlpDownloadAsync(task, progress, ct);
-                }
-                else if (task.IsHls)
+                // Tier 1: HLS (.m3u8), DASH (.mpd) và tệp trực tiếp (.mp4, .mkv, .webm, .mp3, .pdf, .docx, .zip, .rar, .7z, .epub)
+                // đi thẳng qua luồng tải tích hợp kèm Cookie + Referer + User-Agent (bỏ qua yt-dlp).
+                if (task.IsHls && !task.UseYtDlp)
                 {
                     await ProcessHlsDownloadAsync(task, progress, ct);
+                }
+                else if (task.IsMpd && !task.UseYtDlp)
+                {
+                    await ProcessMpdDownloadAsync(task, progress, ct);
+                }
+                else if (task.UseYtDlp)
+                {
+                    await ProcessYtDlpDownloadAsync(task, progress, ct);
                 }
                 else
                 {
@@ -349,15 +585,23 @@ namespace LocalMediaBrowser
                 progress.Report((0, "Đã tạm dừng"));
                 throw;
             }
+            catch (YtDlpDownloadException yex) when (yex.IsUnsupportedUrl)
+            {
+                // Giữ trạng thái mượt để MainWindow.Download.cs chuyển sang Tier 3 fallback mà không nháy lỗi đỏ
+                await _db.UpdateTaskStatusAsync(task.TaskId, DownloadStatus.FAILED);
+                progress.Report((4, "Đang dò luồng trực tiếp trên trang (Tier 3)..."));
+                throw;
+            }
             catch (Exception ex)
             {
                 await _db.UpdateTaskStatusAsync(task.TaskId, DownloadStatus.FAILED);
-                progress.Report((0, $"Lỗi: {ex.Message}"));
+                var (shortLabel, _, _) = ClassifyExceptionForToolbar(ex);
+                progress.Report((0, shortLabel));
                 throw;
             }
             finally
             {
-                // Luôn xoá tệp cookie tạm trên đĩa sau khi phiên yt-dlp kết thúc hoặc tạm dừng
+                // Tier 2: Luôn xoá tệp cookie Netscape tạm trong khối finally ngay khi kết thúc hoặc huỷ
                 if (!string.IsNullOrEmpty(task.CookiesFilePath) && File.Exists(task.CookiesFilePath))
                 {
                     try { File.Delete(task.CookiesFilePath); } catch { }
@@ -390,80 +634,150 @@ namespace LocalMediaBrowser
             return path;
         }
 
-        private static string BuildYtDlpFormatArguments(DownloadQualitySelection q)
+        /// <summary>
+        /// Bộ chọn định dạng an toàn với chuỗi fallback đầy đủ:
+        /// tuyệt đối không gán cứng format ID (-f 137+140), không dùng "-f b" đơn lẻ và không ép [ext=mp4] không có fallback.
+        /// </summary>
+        private static string BuildYtDlpFormatArguments(DownloadQualitySelection q, bool ultraSafeFallback = false)
         {
+            if (ultraSafeFallback)
+            {
+                if (q.IsAudioOnly)
+                {
+                    string af = string.Equals(q.AudioFormat, "m4a", StringComparison.OrdinalIgnoreCase) ? "m4a" : "mp3";
+                    int br = q.AudioBitrateKbps > 0 ? q.AudioBitrateKbps : (af == "m4a" ? 256 : 320);
+                    return $"-f \"ba/ba*/b\" -x --audio-format {af} --audio-quality {br}K";
+                }
+
+                return "-f \"bv*+ba/b\" --merge-output-format mp4";
+            }
+
             switch (q.Tier)
             {
                 case DownloadQualityTier.HighVideo:
                 {
                     int maxH = q.MaxHeight > 0 ? q.MaxHeight : 2160;
-                    // Ưu tiên ghép luồng video độ phân giải cao (1080p/2K/4K) + luồng âm thanh tốt nhất qua FFmpeg
-                    string fmt = $"bestvideo[height<={maxH}]+bestaudio/best[height<={maxH}]/bestvideo+bestaudio/best";
-                    return $"-f \"{fmt}\" --merge-output-format mp4";
+                    string fmt = $"bv*[height<={maxH}]+ba/b[height<={maxH}]/bv*+ba/b";
+                    return $"-f \"{fmt}\" -S \"res:{maxH},ext:mp4:m4a\" --merge-output-format mp4";
                 }
 
                 case DownloadQualityTier.LowVideo:
                 {
                     int maxH = q.MaxHeight > 0 ? q.MaxHeight : 720;
-                    string fmt = $"bestvideo[height<={maxH}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={maxH}]+bestaudio/best[height<={maxH}]/worstvideo+bestaudio/worst";
-                    return $"-f \"{fmt}\" --merge-output-format mp4";
+                    string fmt = $"bv*[height<={maxH}]+ba/b[height<={maxH}]/bv*+ba/b";
+                    return $"-f \"{fmt}\" -S \"res:{maxH},ext:mp4:m4a\" --merge-output-format mp4";
                 }
 
                 case DownloadQualityTier.HighAudio:
                 {
                     string af = string.Equals(q.AudioFormat, "m4a", StringComparison.OrdinalIgnoreCase) ? "m4a" : "mp3";
                     int br = q.AudioBitrateKbps > 0 ? q.AudioBitrateKbps : (af == "m4a" ? 256 : 320);
-                    return $"-f \"bestaudio/best\" -x --audio-format {af} --audio-quality {br}K";
+                    return $"-f \"ba/ba*/b\" -x --audio-format {af} --audio-quality {br}K";
                 }
 
                 case DownloadQualityTier.LowAudio:
                 {
                     string af = string.Equals(q.AudioFormat, "m4a", StringComparison.OrdinalIgnoreCase) ? "m4a" : "mp3";
                     int br = q.AudioBitrateKbps > 0 ? q.AudioBitrateKbps : (af == "m4a" ? 64 : 128);
-                    return $"-f \"worstaudio[abr>=48]/bestaudio/best\" -x --audio-format {af} --audio-quality {br}K";
+                    return $"-f \"ba[abr<=160]/ba/ba*/b\" -x --audio-format {af} --audio-quality {br}K";
                 }
 
                 default:
-                    return "-f \"bestvideo+bestaudio/best\" --merge-output-format mp4";
+                    return "-f \"bv*+ba/b\" -S \"ext:mp4:m4a\" --merge-output-format mp4";
             }
         }
 
-        private async Task ProcessYtDlpDownloadAsync(
+        private string BuildJsRuntimeAndEjsArguments(string url, bool requestRemoteEjs, out bool hasJsRuntime)
+        {
+            var sb = new StringBuilder();
+            string? denoPath = ResolveDenoPath();
+            if (!string.IsNullOrEmpty(denoPath))
+            {
+                hasJsRuntime = true;
+                sb.Append($"--js-runtimes \"deno:{denoPath}\" ");
+            }
+            else
+            {
+                string? nodeSpec = TryDetectNode22RuntimeSpec();
+                if (!string.IsNullOrEmpty(nodeSpec))
+                {
+                    hasJsRuntime = true;
+                    sb.Append(nodeSpec == "node"
+                        ? "--js-runtimes node "
+                        : $"--js-runtimes \"{nodeSpec}\" ");
+                }
+                else
+                {
+                    hasJsRuntime = false;
+                }
+            }
+
+            bool isYouTube = url.Contains("youtube.com", StringComparison.OrdinalIgnoreCase) ||
+                             url.Contains("youtu.be", StringComparison.OrdinalIgnoreCase) ||
+                             url.Contains("youtube-nocookie.com", StringComparison.OrdinalIgnoreCase);
+
+            if (hasJsRuntime && (isYouTube || requestRemoteEjs))
+            {
+                sb.Append("--remote-components ejs:github ");
+            }
+            else if (requestRemoteEjs)
+            {
+                sb.Append("--remote-components ejs:github ");
+            }
+
+            return sb.ToString();
+        }
+
+        private async Task<(int exitCode, string rawStderr, string argsSummary)> RunSingleYtDlpAttemptAsync(
+            string ytDlpPath,
             DownloadTaskRecord task,
+            string outTemplate,
+            bool includeCookies,
+            bool ultraSafeFallback,
+            bool forceRemoteEjs,
             IProgress<(double percentage, string statusText)> progress,
             CancellationToken ct)
         {
-            string ytDlpPath = await EnsureYtDlpBinaryAsync(progress, ct);
-            if (!File.Exists(_mediaProcessor.FfmpegPath))
-                throw new FileNotFoundException($"Không tìm thấy ffmpeg.exe tại: {_mediaProcessor.FfmpegPath}");
-
-            Directory.CreateDirectory(task.TempDir);
-            string outTemplate = Path.Combine(task.TempDir, "ytdlp_media.%(ext)s");
-            string formatArgs = BuildYtDlpFormatArguments(task.Quality);
+            string formatArgs = BuildYtDlpFormatArguments(task.Quality, ultraSafeFallback);
+            string jsArgs = BuildJsRuntimeAndEjsArguments(task.Url, forceRemoteEjs, out _);
 
             var argBuilder = new StringBuilder();
-            argBuilder.Append("--no-playlist --newline --continue --concurrent-fragments 6 --no-warnings ");
-            argBuilder.Append($"--ffmpeg-location \"{_mediaProcessor.ToolsDirectory}\" ");
+            if (task.NoPlaylist)
+                argBuilder.Append("--no-playlist ");
+
+            argBuilder.Append("--newline --continue --concurrent-fragments 6 --no-warnings ");
+            argBuilder.Append($"--ffmpeg-location \"{_mediaProcessor.FfmpegPath}\" ");
+            if (!string.IsNullOrEmpty(jsArgs))
+                argBuilder.Append(jsArgs);
+
             argBuilder.Append(formatArgs).Append(' ');
 
-            if (!string.IsNullOrEmpty(task.CookiesFilePath) && File.Exists(task.CookiesFilePath))
+            if (includeCookies && !string.IsNullOrEmpty(task.CookiesFilePath) && File.Exists(task.CookiesFilePath))
                 argBuilder.Append($"--cookies \"{task.CookiesFilePath}\" ");
 
             if (task.Headers.TryGetValue("User-Agent", out var ua) && !string.IsNullOrWhiteSpace(ua))
                 argBuilder.Append($"--user-agent \"{ua.Replace("\"", "")}\" ");
 
-            if (task.Headers.TryGetValue("Referer", out var referer) && !string.IsNullOrWhiteSpace(referer))
-                argBuilder.Append($"--referer \"{referer.Replace("\"", "")}\" ");
+            string effectiveReferer = task.Headers.TryGetValue("Referer", out var referer) && !string.IsNullOrWhiteSpace(referer)
+                ? referer
+                : task.PageUrl;
+
+            if (!string.IsNullOrWhiteSpace(effectiveReferer) &&
+                (effectiveReferer.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                 effectiveReferer.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+            {
+                argBuilder.Append($"--referer \"{effectiveReferer.Replace("\"", "")}\" ");
+            }
 
             argBuilder.Append($"-o \"{outTemplate}\" ");
             argBuilder.Append($"\"{task.Url}\"");
 
-            progress.Report((2, "Đang phân tích luồng video bằng yt-dlp..."));
+            string finalArgs = argBuilder.ToString();
 
             var psi = new ProcessStartInfo
             {
                 FileName = ytDlpPath,
-                Arguments = argBuilder.ToString(),
+                Arguments = finalArgs,
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
@@ -525,7 +839,7 @@ namespace LocalMediaBrowser
                         lock (stderrLines)
                         {
                             stderrLines.Add(errLine);
-                            if (stderrLines.Count > 12) stderrLines.RemoveAt(0);
+                            if (stderrLines.Count > 50) stderrLines.RemoveAt(0);
                         }
                     }
                 }
@@ -535,12 +849,82 @@ namespace LocalMediaBrowser
             await Task.WhenAll(stdoutTask, stderrTask);
             ct.ThrowIfCancellationRequested();
 
-            if (proc.ExitCode != 0)
+            string rawStderr;
+            lock (stderrLines)
             {
-                string errMsg;
-                lock (stderrLines) errMsg = string.Join(" | ", stderrLines);
-                MediaProcessor.Log($"[yt-dlp lỗi] URL={task.Url} | {errMsg}");
-                throw new Exception(string.IsNullOrWhiteSpace(errMsg) ? "yt-dlp không tải được video này." : errMsg);
+                rawStderr = string.Join(Environment.NewLine, stderrLines);
+            }
+
+            return (proc.ExitCode, rawStderr, finalArgs);
+        }
+
+        private async Task ProcessYtDlpDownloadAsync(
+            DownloadTaskRecord task,
+            IProgress<(double percentage, string statusText)> progress,
+            CancellationToken ct)
+        {
+            string ytDlpPath = await EnsureYtDlpBinaryAsync(progress, ct);
+            if (!File.Exists(_mediaProcessor.FfmpegPath))
+                throw new FileNotFoundException($"Không tìm thấy ffmpeg.exe tại: {_mediaProcessor.FfmpegPath}");
+
+            Directory.CreateDirectory(task.TempDir);
+            string outTemplate = Path.Combine(task.TempDir, "ytdlp_media.%(ext)s");
+            bool hasCookies = !string.IsNullOrEmpty(task.CookiesFilePath) && File.Exists(task.CookiesFilePath);
+
+            progress.Report((2, "Đang phân tích luồng video bằng yt-dlp..."));
+
+            var (exitCode, rawStderr, argsUsed) = await RunSingleYtDlpAttemptAsync(
+                ytDlpPath, task, outTemplate,
+                includeCookies: hasCookies,
+                ultraSafeFallback: false,
+                forceRemoteEjs: false,
+                progress, ct);
+
+            // Tự động thử lại với fallback phổ quát (bv*+ba/b + EJS, hoặc bỏ cookie phiên nếu cookie ép YouTube vào web client thiếu JS runtime)
+            if (exitCode != 0)
+            {
+                bool isFormatOrChallengeFailure =
+                    rawStderr.Contains("Requested format is not available", StringComparison.OrdinalIgnoreCase) ||
+                    rawStderr.Contains("Only images are available", StringComparison.OrdinalIgnoreCase) ||
+                    rawStderr.Contains("Signature extraction failed", StringComparison.OrdinalIgnoreCase) ||
+                    rawStderr.Contains("nsig", StringComparison.OrdinalIgnoreCase) ||
+                    rawStderr.Contains("ejs", StringComparison.OrdinalIgnoreCase) ||
+                    rawStderr.Contains("format is not available", StringComparison.OrdinalIgnoreCase);
+
+                if (isFormatOrChallengeFailure)
+                {
+                    BuildJsRuntimeAndEjsArguments(task.Url, requestRemoteEjs: false, out bool hasJsRuntime);
+                    bool retryWithCookies = hasCookies && hasJsRuntime;
+
+                    progress.Report((3, "Đang chuyển sang luồng dự phòng tương thích..."));
+                    var retry = await RunSingleYtDlpAttemptAsync(
+                        ytDlpPath, task, outTemplate,
+                        includeCookies: retryWithCookies,
+                        ultraSafeFallback: true,
+                        forceRemoteEjs: hasJsRuntime,
+                        progress, ct);
+
+                    exitCode = retry.exitCode;
+                    if (exitCode != 0 && !string.IsNullOrWhiteSpace(retry.rawStderr))
+                    {
+                        rawStderr = retry.rawStderr;
+                        argsUsed = retry.argsSummary;
+                    }
+                }
+            }
+
+            if (exitCode != 0)
+            {
+                bool isUnsupportedUrl = rawStderr.Contains("Unsupported URL", StringComparison.OrdinalIgnoreCase);
+                var (shortLabel, suggestsUpdate) = ClassifyYtDlpStderr(rawStderr, task.Url);
+                string denoState = ResolveDenoPath() ?? (TryDetectNode22RuntimeSpec() ?? "none");
+                string fullLog =
+                    $"[{shortLabel}] ExitCode={exitCode} | JSRuntime={denoState}{Environment.NewLine}" +
+                    $"URL: {task.Url}{Environment.NewLine}" +
+                    (string.IsNullOrWhiteSpace(rawStderr) ? "yt-dlp exited with non-zero status without stderr output." : rawStderr);
+
+                MediaProcessor.Log($"[yt-dlp lỗi] {fullLog} | Args={argsUsed}");
+                throw new YtDlpDownloadException(shortLabel, fullLog, suggestsUpdate, isUnsupportedUrl);
             }
 
             // Tìm tệp đầu ra hoàn chỉnh (bỏ qua .part, .ytdl, cookies.txt)
@@ -882,6 +1266,195 @@ namespace LocalMediaBrowser
             await FinishAsync(task, ok, progress);
         }
 
+        // ════════════════════════ TIER 1: MPEG-DASH (.MPD) TRỰC TIẾP QUA FFMPEG + SESSION HEADERS ════════════════════════
+
+        private async Task ProcessMpdDownloadAsync(
+            DownloadTaskRecord task,
+            IProgress<(double percentage, string statusText)> progress,
+            CancellationToken ct)
+        {
+            if (!File.Exists(_mediaProcessor.FfmpegPath))
+                throw new FileNotFoundException($"Không tìm thấy ffmpeg.exe tại: {_mediaProcessor.FfmpegPath}");
+
+            string? outDir = Path.GetDirectoryName(task.OutputPath);
+            if (!string.IsNullOrEmpty(outDir)) Directory.CreateDirectory(outDir);
+
+            progress.Report((2, "Đang kết nối luồng DASH (.mpd)..."));
+
+            bool ok = await RunDirectFfmpegStreamCaptureAsync(
+                task, task.OutputPath, transcodeAudioToAac: false, progress, ct);
+
+            // Nếu luồng DASH chứa codec âm thanh Opus/Vorbis không đóng gói trực tiếp được vào container .mp4 với -c copy,
+            // tự động thử lại chuyển âm thanh sang AAC 256k mà vẫn copy nguyên vẹn luồng hình ảnh.
+            if (!ok && !task.Quality.IsAudioOnly)
+            {
+                if (File.Exists(task.OutputPath))
+                {
+                    try { File.Delete(task.OutputPath); } catch { }
+                }
+
+                ok = await RunDirectFfmpegStreamCaptureAsync(
+                    task, task.OutputPath, transcodeAudioToAac: true, progress, ct);
+            }
+
+            try { Directory.Delete(task.TempDir, recursive: true); } catch { }
+            await FinishAsync(task, ok, progress);
+        }
+
+        private async Task<bool> RunDirectFfmpegStreamCaptureAsync(
+            DownloadTaskRecord task,
+            string targetOutputPath,
+            bool transcodeAudioToAac,
+            IProgress<(double percentage, string statusText)> progress,
+            CancellationToken ct)
+        {
+            if (File.Exists(targetOutputPath))
+            {
+                try { File.Delete(targetOutputPath); } catch { }
+            }
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = _mediaProcessor.FfmpegPath,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardError = true,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+
+            psi.ArgumentList.Add("-y");
+
+            if (task.Headers.TryGetValue("User-Agent", out var ua) && !string.IsNullOrWhiteSpace(ua))
+            {
+                psi.ArgumentList.Add("-user_agent");
+                psi.ArgumentList.Add(ua.Replace("\r", " ").Replace("\n", " ").Trim());
+            }
+
+            var headerLines = new StringBuilder();
+            foreach (var kv in task.Headers)
+            {
+                if (SkippedRequestHeaders.Contains(kv.Key) ||
+                    kv.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase) ||
+                    string.IsNullOrWhiteSpace(kv.Value))
+                    continue;
+
+                string cleanVal = kv.Value.Replace("\r", " ").Replace("\n", " ").Trim();
+                headerLines.Append(kv.Key).Append(": ").Append(cleanVal).Append("\r\n");
+            }
+
+            if (headerLines.Length > 0)
+            {
+                psi.ArgumentList.Add("-headers");
+                psi.ArgumentList.Add(headerLines.ToString());
+            }
+
+            psi.ArgumentList.Add("-protocol_whitelist");
+            psi.ArgumentList.Add("file,http,https,tcp,tls,crypto,data");
+            psi.ArgumentList.Add("-i");
+            psi.ArgumentList.Add(task.Url);
+
+            if (task.Quality.IsAudioOnly)
+            {
+                bool isM4a = string.Equals(task.Quality.AudioFormat, "m4a", StringComparison.OrdinalIgnoreCase);
+                int br = task.Quality.AudioBitrateKbps > 0 ? task.Quality.AudioBitrateKbps : (isM4a ? 256 : 320);
+                psi.ArgumentList.Add("-vn");
+                psi.ArgumentList.Add("-c:a");
+                psi.ArgumentList.Add(isM4a ? "aac" : "libmp3lame");
+                psi.ArgumentList.Add("-b:a");
+                psi.ArgumentList.Add($"{br}k");
+                if (isM4a)
+                {
+                    psi.ArgumentList.Add("-movflags");
+                    psi.ArgumentList.Add("+faststart");
+                }
+            }
+            else if (transcodeAudioToAac)
+            {
+                psi.ArgumentList.Add("-c:v");
+                psi.ArgumentList.Add("copy");
+                psi.ArgumentList.Add("-c:a");
+                psi.ArgumentList.Add("aac");
+                psi.ArgumentList.Add("-b:a");
+                psi.ArgumentList.Add("256k");
+                psi.ArgumentList.Add("-movflags");
+                psi.ArgumentList.Add("+faststart");
+            }
+            else
+            {
+                psi.ArgumentList.Add("-c");
+                psi.ArgumentList.Add("copy");
+                psi.ArgumentList.Add("-movflags");
+                psi.ArgumentList.Add("+faststart");
+            }
+
+            psi.ArgumentList.Add(targetOutputPath);
+
+            using var proc = new Process { StartInfo = psi };
+            proc.Start();
+
+            using var cancelReg = ct.Register(() =>
+            {
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+            });
+
+            double totalSeconds = 0;
+            var errLog = new List<string>();
+
+            string? line;
+            while ((line = await proc.StandardError.ReadLineAsync(ct)) != null)
+            {
+                if (!string.IsNullOrWhiteSpace(line))
+                {
+                    errLog.Add(line);
+                    if (errLog.Count > 30) errLog.RemoveAt(0);
+                }
+
+                if (totalSeconds <= 0)
+                {
+                    var dm = FfmpegDurationRegex.Match(line);
+                    if (dm.Success)
+                        totalSeconds = ParseHmsToSeconds(dm);
+                }
+
+                var tm = FfmpegTimeRegex.Match(line);
+                if (tm.Success)
+                {
+                    double curSec = ParseHmsToSeconds(tm);
+                    if (totalSeconds > 0)
+                    {
+                        double pct = Math.Clamp(curSec / totalSeconds * 98.0, 1.0, 98.0);
+                        progress.Report((pct, $"Đang tải DASH ({pct:F1}%)..."));
+                    }
+                    else
+                    {
+                        progress.Report((50, $"Đang tải DASH ({TimeSpan.FromSeconds(curSec):mm\\:ss})..."));
+                    }
+                }
+            }
+
+            await proc.WaitForExitAsync(ct);
+            ct.ThrowIfCancellationRequested();
+
+            bool success = proc.ExitCode == 0 &&
+                           File.Exists(targetOutputPath) &&
+                           new FileInfo(targetOutputPath).Length > 0;
+
+            if (!success)
+            {
+                MediaProcessor.Log($"[DASH FFmpeg] Exit={proc.ExitCode} | {string.Join(" | ", errLog)}");
+            }
+
+            return success;
+        }
+
+        private static double ParseHmsToSeconds(Match m)
+        {
+            double h = double.TryParse(m.Groups["h"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var hv) ? hv : 0;
+            double min = double.TryParse(m.Groups["m"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var mv) ? mv : 0;
+            double sec = double.TryParse(m.Groups["s"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var sv) ? sv : 0;
+            return h * 3600.0 + min * 60.0 + sec;
+        }
+
         // ════════════════════════ TẦNG (A/B): MP4 TRỰC TIẾP ĐA LUỒNG ════════════════════════
 
         private async Task ProcessDirectMp4DownloadAsync(
@@ -904,19 +1477,21 @@ namespace LocalMediaBrowser
 
                 string respType = probeResp.Content.Headers.ContentType?.MediaType ?? string.Empty;
                 if (respType.Contains("text/html") || respType.Contains("application/json"))
-                    throw new Exception("Link video đã hết hạn hoặc bị chặn. Hãy tải lại trang web và bắt lại link.");
+                    throw new Exception("Link tài nguyên đã hết hạn hoặc bị chặn. Hãy tải lại trang web và bắt lại link.");
 
                 if (probeResp.StatusCode == HttpStatusCode.PartialContent)
                 {
                     totalFileSize = probeResp.Content.Headers.ContentRange?.Length ?? 0;
-                    supportsRange = totalFileSize > 2 * 1024 * 1024;
+                    supportsRange = totalFileSize > 1024 * 1024;
                 }
                 else
                 {
                     totalFileSize = probeResp.Content.Headers.ContentLength ?? 0;
                 }
 
-                int partCount = supportsRange ? 4 : 1;
+                int partCount = supportsRange
+                    ? (totalFileSize >= 16 * 1024 * 1024 ? MaxConcurrentThreads : 4)
+                    : 1;
                 long partSize = totalFileSize > 0 ? totalFileSize / partCount : 0;
 
                 var newSegments = new List<DownloadSegmentRecord>();
@@ -948,7 +1523,7 @@ namespace LocalMediaBrowser
 
             bool isMultiPart = segments.Count > 1;
             long totalDownloaded = segments.Sum(s => File.Exists(s.LocalFilePath) ? new FileInfo(s.LocalFilePath).Length : 0L);
-            using var semaphore = new SemaphoreSlim(4);
+            using var semaphore = new SemaphoreSlim(MaxConcurrentThreads);
 
             async Task<bool> DownloadPartAsync(DownloadSegmentRecord seg)
             {
@@ -1010,7 +1585,11 @@ namespace LocalMediaBrowser
                         if (totalFileSize > 0)
                         {
                             double pct = (double)currentTotal / totalFileSize * 100.0;
-                            progress.Report((Math.Min(98, pct), $"Đang tải ({pct:F1}%)..."));
+                            progress.Report((Math.Min(98, pct), $"Đang tải đa luồng ({pct:F1}%)..."));
+                        }
+                        else
+                        {
+                            progress.Report((50, $"Đang tải ({DetectedMediaItem.FormatByteSize(currentTotal)})..."));
                         }
                     }
                 }
@@ -1044,6 +1623,31 @@ namespace LocalMediaBrowser
                 long actual = File.Exists(seg.LocalFilePath) ? new FileInfo(seg.LocalFilePath).Length : -1;
                 if (actual != expected)
                     throw new IOException($"Phần {seg.SegmentIndex} không đủ dung lượng ({actual}/{expected} byte).");
+            }
+
+            // Đối với tài liệu (.pdf, .docx, .zip, .epub) hoặc tệp nguyên bản tải trực tiếp đa luồng:
+            // ghép thẳng các phân mảnh vào tệp đích mà không chạy FFmpeg remux.
+            if (task.IsRawFileDownload)
+            {
+                string? outDir = Path.GetDirectoryName(task.OutputPath);
+                if (!string.IsNullOrEmpty(outDir)) Directory.CreateDirectory(outDir);
+                if (File.Exists(task.OutputPath)) File.Delete(task.OutputPath);
+
+                await using (var rawOutStream = new FileStream(task.OutputPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    foreach (var seg in segments.OrderBy(s => s.SegmentIndex))
+                    {
+                        await using var partStream = new FileStream(seg.LocalFilePath, FileMode.Open, FileAccess.Read);
+                        await partStream.CopyToAsync(rawOutStream, ct);
+                    }
+                }
+
+                if (totalFileSize > 0 && new FileInfo(task.OutputPath).Length != totalFileSize)
+                    throw new IOException("Tệp sau khi ghép đa luồng không khớp dung lượng gốc.");
+
+                try { Directory.Delete(task.TempDir, recursive: true); } catch { }
+                await FinishAsync(task, ok: true, progress);
+                return;
             }
 
             string mergedRawMp4 = Path.Combine(task.TempDir, "merged_raw.mp4");
@@ -1092,7 +1696,7 @@ namespace LocalMediaBrowser
             else
             {
                 await _db.UpdateTaskStatusAsync(task.TaskId, DownloadStatus.FAILED);
-                progress.Report((0, "Lỗi xử lý media (xem ffmpeg_errors.log trong AppData\\Local\\BN_Browse)"));
+                progress.Report((0, "Lỗi xử lý media (xem ffmpeg_errors.log trong AppData\\Local\\Aurelius)"));
             }
         }
     }

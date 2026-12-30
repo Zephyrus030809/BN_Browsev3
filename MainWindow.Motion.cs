@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 using System.Diagnostics;
 using System.Globalization;
@@ -12,6 +13,8 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
 using System.Windows.Threading;
+using LocalMediaBrowser.Core.Bookmarks;
+using LocalMediaBrowser.Core.UI;
 
 namespace LocalMediaBrowser
 {
@@ -21,7 +24,7 @@ namespace LocalMediaBrowser
     /// </summary>
     public partial class MainWindow
     {
-        private enum DynamicIslandMode { Hidden, MediaReady, Downloading, Toast }
+        private enum DynamicIslandMode { Hidden, MediaReady, Downloading, Toast, Error, NoStream }
 
         private readonly AppleMotionEngine _motion = new();
 
@@ -65,9 +68,32 @@ namespace LocalMediaBrowser
         private IslandPanel _panelMedia = null!;
         private IslandPanel _panelDownload = null!;
         private IslandPanel _panelToast = null!;
+        private IslandPanel _panelError = null!;
+        private IslandPanel _panelNoStream = null!;
         private DynamicIslandMode _islandMode = DynamicIslandMode.Hidden;
+        private bool _hasActiveDownloadError;
+        private bool _hasNoStreamPrompt;
         private CancellationTokenSource? _toastCts;
         private int _lastMediaCount;
+
+        private static readonly LinearGradientBrush IslandNormalBorderBrush = CreateFrozenVerticalGradient(
+            Color.FromArgb(0x80, 0x34, 0xD3, 0x99),
+            Color.FromArgb(0x26, 0xFF, 0xFF, 0xFF));
+
+        private static readonly LinearGradientBrush IslandErrorBorderBrush = CreateFrozenVerticalGradient(
+            Color.FromArgb(0xAA, 0xF8, 0x71, 0x71),
+            Color.FromArgb(0x28, 0xFF, 0xFF, 0xFF));
+
+        private static readonly LinearGradientBrush IslandNoStreamBorderBrush = CreateFrozenVerticalGradient(
+            Color.FromArgb(0xAA, 0xFB, 0xBF, 0x24),
+            Color.FromArgb(0x28, 0xFF, 0xFF, 0xFF));
+
+        private static LinearGradientBrush CreateFrozenVerticalGradient(Color top, Color bottom)
+        {
+            var brush = new LinearGradientBrush(top, bottom, new Point(0, 0), new Point(0, 1));
+            brush.Freeze();
+            return brush;
+        }
 
         // ───────── thanh thẻ dọc (cử chỉ) ─────────
         private const double SidebarFullWidth = 232.0;
@@ -94,6 +120,9 @@ namespace LocalMediaBrowser
         // ───────── popup kính ─────────
         private GlassSheet _tabSearchSheet = null!;
         private GlassSheet _mediaSheet = null!;
+        private GlassSheet _shieldSheet = null!;
+        private GlassSheet _siteMenuSheet = null!;
+        private GlassSheet _bookmarkSheet = null!;
         private GlassSheet _menuSheet = null!;
 
         // ───────── biểu tượng ─────────
@@ -200,6 +229,7 @@ namespace LocalMediaBrowser
                 perimeter += (StarPoints[(i + 1) % StarPoints.Length] - StarPoints[i]).Length;
             double dashLen = perimeter / BookmarkStarPath.StrokeThickness;
             _starDash = new DoubleCollection { dashLen, dashLen + 2 };
+            _starDash.Freeze();
 
             _bookmarkDraw = _motion.CreateSpring(1.0, SpringParameters.Smooth, p =>
             {
@@ -259,7 +289,9 @@ namespace LocalMediaBrowser
             _motion.AttachTactileSpring(BtnPauseResume, 1.08, 0.86);
             _motion.AttachTactileSpring(BtnIslandFolder, 1.08, 0.86);
             _motion.AttachTactileSpring(BtnBookmark, 1.12, 0.84);
-            _motion.AttachTactileSpring(BtnSpeedreader, 1.10, 0.86);
+            _motion.AttachTactileSpring(BtnQuickCaptureUrl, 1.10, 0.86);
+            _motion.AttachTactileSpring(BtnCleanView, 1.10, 0.86);
+            _motion.AttachTactileSpring(BtnSiteMenu, 1.10, 0.86);
         }
 
         private void PlayIntro() => _intro.SetTarget(1.0, SpringParameters.Gentle);
@@ -525,6 +557,8 @@ namespace LocalMediaBrowser
             _panelMedia = CreateIslandPanel(IslandMediaPanel);
             _panelDownload = CreateIslandPanel(IslandDownloadPanel);
             _panelToast = CreateIslandPanel(IslandToastPanel);
+            _panelError = CreateIslandPanel(IslandErrorPanel);
+            _panelNoStream = CreateIslandPanel(IslandNoStreamPanel);
 
             _islandWidth = _motion.CreateSpring(0, SpringParameters.FluidIsland, w => DynamicIslandBorder.Width = Math.Max(0, w), () =>
             {
@@ -561,18 +595,60 @@ namespace LocalMediaBrowser
                 return;
             }
 
+            if (_hasActiveDownloadError)
+            {
+                SetDynamicIsland(DynamicIslandMode.Error);
+                return;
+            }
+
+            if (_hasNoStreamPrompt)
+            {
+                SetDynamicIsland(DynamicIslandMode.NoStream);
+                return;
+            }
+
             int mediaCount = _tabMediaMap.TryGetValue(_currentTabId, out var list) ? list.Count : 0;
-            if (mediaCount > 0)
+            if (mediaCount > 0 && list != null)
             {
                 RollText(TxtMediaCount, mediaCount.ToString(), _mediaCountY, _mediaCountO, up: mediaCount > _lastMediaCount);
                 if (mediaCount > _lastMediaCount) _islandArrowY.Impulse(55.0, SpringParameters.Playful);
                 _lastMediaCount = mediaCount;
+                UpdateIslandMediaSubBadges(list);
                 SetDynamicIsland(DynamicIslandMode.MediaReady);
                 return;
             }
 
             _lastMediaCount = 0;
             SetDynamicIsland(DynamicIslandMode.Hidden);
+        }
+
+        private void UpdateIslandMediaSubBadges(IReadOnlyList<DetectedMediaItem> list)
+        {
+            var previewItem = list.FirstOrDefault(m =>
+                m.LengthStatus is MediaLengthStatus.ConfirmedPreview or MediaLengthStatus.LikelyPreview);
+            var fullPartialItem = list.FirstOrDefault(m =>
+                m.LengthStatus == MediaLengthStatus.PartialLargeSource);
+
+            if (fullPartialItem != null)
+            {
+                IslandMediaPreviewChip.Visibility = Visibility.Collapsed;
+                BtnIslandFullStreamQuick.Visibility = Visibility.Visible;
+                BtnIslandFullStreamQuick.Content = $"⚡ {fullPartialItem.PartialLargeBadgeText}";
+                BtnIslandFullStreamQuick.ToolTip = fullPartialItem.PreviewBadgeTooltip;
+                BtnIslandFullStreamQuick.Tag = fullPartialItem;
+            }
+            else if (previewItem != null)
+            {
+                BtnIslandFullStreamQuick.Visibility = Visibility.Collapsed;
+                IslandMediaPreviewChip.Visibility = Visibility.Visible;
+                TxtIslandMediaPreviewChip.Text = previewItem.PreviewBadgeText;
+                IslandMediaPreviewChip.ToolTip = previewItem.PreviewBadgeTooltip;
+            }
+            else
+            {
+                IslandMediaPreviewChip.Visibility = Visibility.Collapsed;
+                BtnIslandFullStreamQuick.Visibility = Visibility.Collapsed;
+            }
         }
 
         private void SetDynamicIsland(DynamicIslandMode mode, string? toastText = null)
@@ -582,12 +658,29 @@ namespace LocalMediaBrowser
             if (mode == DynamicIslandMode.Toast && toastText != null)
                 TxtIslandToast.Text = toastText;
 
+            if (mode == DynamicIslandMode.Error)
+            {
+                DynamicIslandBorder.SetResourceReference(Border.BorderBrushProperty, "IslandErrorBorderBrush");
+            }
+            else if (mode == DynamicIslandMode.NoStream)
+            {
+                DynamicIslandBorder.ToolTip = "No stream detected yet — play the video for a few seconds and try again";
+                DynamicIslandBorder.SetResourceReference(Border.BorderBrushProperty, "IslandWarningBorderBrush");
+            }
+            else
+            {
+                DynamicIslandBorder.ToolTip = null;
+                DynamicIslandBorder.SetResourceReference(Border.BorderBrushProperty, "IslandNormalBorderBrush");
+            }
+
             if (mode != DynamicIslandMode.Hidden)
                 DynamicIslandBorder.Visibility = Visibility.Visible;
 
             SetPanel(_panelMedia, mode == DynamicIslandMode.MediaReady);
             SetPanel(_panelDownload, mode == DynamicIslandMode.Downloading);
             SetPanel(_panelToast, mode == DynamicIslandMode.Toast);
+            SetPanel(_panelError, mode == DynamicIslandMode.Error);
+            SetPanel(_panelNoStream, mode == DynamicIslandMode.NoStream);
 
             switch (mode)
             {
@@ -598,10 +691,23 @@ namespace LocalMediaBrowser
                     break;
 
                 case DynamicIslandMode.MediaReady:
-                    _islandWidth.SetTarget(94, SpringParameters.FluidIsland);
+                {
+                    double targetMediaW = 96;
+                    if (BtnIslandFullStreamQuick.Visibility == Visibility.Visible)
+                    {
+                        BtnIslandFullStreamQuick.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                        targetMediaW = Math.Clamp(96 + BtnIslandFullStreamQuick.DesiredSize.Width + 10, 180, 290);
+                    }
+                    else if (IslandMediaPreviewChip.Visibility == Visibility.Visible)
+                    {
+                        IslandMediaPreviewChip.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                        targetMediaW = Math.Clamp(96 + IslandMediaPreviewChip.DesiredSize.Width + 10, 172, 276);
+                    }
+                    _islandWidth.SetTarget(targetMediaW, SpringParameters.FluidIsland);
                     _islandScale.SetTarget(1.0, SpringParameters.FluidIsland, initialVelocity: 0.9);
                     _islandOpacity.SetTarget(1.0, SpringParameters.Snappy);
                     break;
+                }
 
                 case DynamicIslandMode.Downloading:
                     _islandWidth.SetTarget(268, SpringParameters.FluidIsland);
@@ -616,6 +722,23 @@ namespace LocalMediaBrowser
                     double toastWidth = Math.Clamp(TxtIslandToast.DesiredSize.Width + 7 + 6 + 20 + 6, 148, 330);
                     _islandWidth.SetTarget(toastWidth, SpringParameters.FluidIsland);
                     _islandScale.SetTarget(1.0, SpringParameters.FluidIsland, initialVelocity: 1.1);
+                    _islandOpacity.SetTarget(1.0, SpringParameters.Snappy);
+                    break;
+
+                case DynamicIslandMode.Error:
+                    TxtDownloadErrorShort.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                    double errorWidth = Math.Clamp(TxtDownloadErrorShort.DesiredSize.Width + 148, 256, 336);
+                    _islandWidth.SetTarget(errorWidth, SpringParameters.FluidIsland);
+                    _islandScale.SetTarget(1.0, SpringParameters.FluidIsland, initialVelocity: 0.9);
+                    _islandOpacity.SetTarget(1.0, SpringParameters.Snappy);
+                    break;
+
+                case DynamicIslandMode.NoStream:
+                    TxtNoStreamHint.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                    double maxAllowed = ActualWidth > 800 ? Math.Min(504, ActualWidth * 0.45) : 360;
+                    double noStreamWidth = Math.Clamp(TxtNoStreamHint.DesiredSize.Width + 114, 320, Math.Max(336, maxAllowed));
+                    _islandWidth.SetTarget(noStreamWidth, SpringParameters.FluidIsland);
+                    _islandScale.SetTarget(1.0, SpringParameters.FluidIsland, initialVelocity: 0.9);
                     _islandOpacity.SetTarget(1.0, SpringParameters.Snappy);
                     break;
             }
@@ -661,13 +784,20 @@ namespace LocalMediaBrowser
             o.SetTarget(1, SpringParameters.Snappy);
         }
 
-        /// <summary>Gọi từ luồng UI mỗi khi cập nhật số quảng cáo đã chặn (đã gom theo lô).</summary>
-        private void OnAdsBlockedBatch(long count)
+        /// <summary>Gọi từ luồng UI mỗi khi cập nhật số quảng cáo đã chặn (hiển thị bộ đếm theo thẻ đang mở + tổng phiên).</summary>
+        private void OnAdsBlockedBatch(long activeTabCount, long sessionTotal)
         {
-            RollText(TxtShieldCount, count.ToString(), _shieldCountY, _shieldCountO, up: true);
+            RollText(TxtShieldCount, activeTabCount.ToString(), _shieldCountY, _shieldCountO, up: true);
+            TxtShieldTotalHint.Text = sessionTotal > activeTabCount ? $"/{sessionTotal}" : string.Empty;
+            BtnShieldToggle.ToolTip =
+                $"{AdBlockEngine.Instance.BackendStatusSummary} — Thẻ này: {activeTabCount} đã chặn (Tổng phiên: {sessionTotal})\nChuột trái: Cấu hình 6 tầng • Chuột phải: Bật/Tắt nhanh";
+
             _shieldScale.Impulse(3.2, SpringParameters.Playful);
             _shieldPulse.Snap(0);
             _shieldPulse.SetTarget(1.0, SpringParameters.Smooth);
+
+            if (NewTabXamlRoot.Visibility == Visibility.Visible)
+                RefreshNewTabStatsUI();
         }
 
         private void SetPausePlayIcon(bool paused)
@@ -680,21 +810,37 @@ namespace LocalMediaBrowser
             _pausePlayAngle.SetTarget(0, SpringParameters.Smooth);
         }
 
-        private void UpdateBookmarkIconState(string url, bool animate = false)
+        private void UpdateBookmarkIconState(string? url, bool animate = false)
         {
-            bool saved = _bookmarks.Any(b => b.Url.Equals(url, StringComparison.OrdinalIgnoreCase));
+            if (BookmarkStarPath == null) return;
+
+            // Blank internal pages (aurelius://newtab, bn://newtab, about:blank) never light up the Star
+            bool saved = BookmarkManager.Instance.IsBookmarked(url);
 
             if (!saved)
             {
-                BookmarkStarPath.Stroke = MutedIconBrush;
+                BookmarkStarPath.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "IconMutedBrush");
                 BookmarkStarPath.Fill = Brushes.Transparent;
                 _bookmarkDraw.Snap(1.0);
                 _starFill.Opacity = 0;
+                if (BtnBookmark != null)
+                    BtnBookmark.ToolTip = "Lưu dấu trang (Ctrl+D)";
                 return;
             }
 
-            BookmarkStarPath.Stroke = BookmarkedBrush;
+            _starFill.Color = ThemeManager.CurrentTheme == AppThemeMode.LightSunriseOrange
+                ? Color.FromRgb(0xEA, 0x58, 0x0C)
+                : BookmarkedColor;
+            BookmarkStarPath.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "PrimaryAccentBrush");
             BookmarkStarPath.Fill = _starFill;
+
+            var existing = BookmarkManager.Instance.FindByUrl(url);
+            if (BtnBookmark != null)
+            {
+                BtnBookmark.ToolTip = existing != null
+                    ? $"Đã lưu trong \"{existing.FolderName}\" — Bấm để sửa / bỏ lưu (Ctrl+D)"
+                    : "Chỉnh sửa dấu trang (Ctrl+D)";
+            }
 
             if (animate)
             {
@@ -719,10 +865,12 @@ namespace LocalMediaBrowser
         {
             private readonly FrameworkElement _layer;
             private readonly FrameworkElement _root;
+            private readonly GlassSurface _surface;
             private readonly FrameworkElement _anchor;
             private readonly FrameworkElement? _content;
             private readonly Action<GlassSheet> _opening;
             private readonly Action _opened;
+            private readonly Action<GlassSurface, Rect> _requestBackdrop;
             private readonly ScaleTransform _scale = new(1, 1);
             private readonly TranslateTransform _translate = new();
             private readonly SpringScalar _progress;
@@ -731,15 +879,17 @@ namespace LocalMediaBrowser
             private bool _closing;
 
             public FrameworkElement Root => _root;
+            public GlassSurface Surface => _surface;
             public FrameworkElement Anchor => _anchor;
             public bool IsVisible => _root.Visibility == Visibility.Visible;
             public bool IsOpen => IsVisible && !_closing;
 
-            public GlassSheet(AppleMotionEngine motion, FrameworkElement layer, FrameworkElement root, FrameworkElement anchor,
-                              FrameworkElement? content, Action<GlassSheet> opening, Action opened)
+            public GlassSheet(AppleMotionEngine motion, FrameworkElement layer, FrameworkElement root, GlassSurface surface,
+                              FrameworkElement anchor, FrameworkElement? content, Action<GlassSheet> opening, Action opened,
+                              Action<GlassSurface, Rect> requestBackdrop)
             {
-                _layer = layer; _root = root; _anchor = anchor; _content = content;
-                _opening = opening; _opened = opened;
+                _layer = layer; _root = root; _surface = surface; _anchor = anchor; _content = content;
+                _opening = opening; _opened = opened; _requestBackdrop = requestBackdrop;
 
                 _root.RenderTransform = new TransformGroup { Children = { _scale, _translate } };
                 _root.Opacity = 0;
@@ -759,8 +909,6 @@ namespace LocalMediaBrowser
 
                 _root.Opacity = Math.Clamp(p * 2.0, 0, 1);
                 if (_content != null) _content.Opacity = Math.Clamp((p - 0.25) * 2.2, 0, 1);
-
-                GlassManager.Instance.Poke();   // nền phía sau đang bị che/hé: lấy mẫu lại độ sáng
             }
 
             public void Open()
@@ -770,7 +918,8 @@ namespace LocalMediaBrowser
                     if (_closing)
                     {
                         _closing = false;
-                        _progress.SetTarget(1.0, SpringParameters.FluidIsland);   // ngắt lúc đang đóng -> mở lại mượt
+                        _progress.SetTarget(1.0, SpringParameters.FluidIsland);
+                        CaptureSettledBackdrop();
                     }
                     return;
                 }
@@ -782,6 +931,10 @@ namespace LocalMediaBrowser
                 _root.Visibility = Visibility.Visible;
                 _root.UpdateLayout();
                 Place();
+
+                // Capture one-shot blurred backdrop at the exact settled bounds BEFORE applying initial spring scale
+                CaptureSettledBackdrop();
+
                 ComputeOrigin();
 
                 _progress.Snap(0);
@@ -793,15 +946,29 @@ namespace LocalMediaBrowser
                 _opened();
             }
 
+            private void CaptureSettledBackdrop()
+            {
+                try
+                {
+                    if (_surface.ActualWidth <= 2 || _surface.ActualHeight <= 2) return;
+                    Rect settled = _surface.TransformToVisual(_layer)
+                        .TransformBounds(new Rect(0, 0, _surface.ActualWidth, _surface.ActualHeight));
+                    _requestBackdrop(_surface, settled);
+                }
+                catch { }
+            }
+
             public void Close()
             {
                 if (!IsVisible || _closing) return;
                 _closing = true;
+                _surface.CancelPendingCapture();
                 _progress.SetTarget(0, SpringParameters.Snappy, onSettledOnce: () =>
                 {
                     if (!_closing) return;
                     _closing = false;
                     _root.Visibility = Visibility.Collapsed;
+                    _surface.ReleaseCapturedBackdrop();
                 });
             }
 
@@ -819,11 +986,21 @@ namespace LocalMediaBrowser
             {
                 try
                 {
-                    Rect a = _anchor.TransformToVisual(_layer).TransformBounds(new Rect(0, 0, _anchor.ActualWidth, _anchor.ActualHeight));
                     double w = _root.ActualWidth, h = _root.ActualHeight;
+                    double left, top;
 
-                    double left = Math.Clamp(a.Right - w, 10, Math.Max(10, _layer.ActualWidth - w - 10));
-                    double top = Math.Max(10, a.Bottom + 8);
+                    if (_anchor.IsVisible && _anchor.ActualWidth >= 2)
+                    {
+                        Rect a = _anchor.TransformToVisual(_layer).TransformBounds(new Rect(0, 0, _anchor.ActualWidth, _anchor.ActualHeight));
+                        left = Math.Clamp(a.Right - w, 10, Math.Max(10, _layer.ActualWidth - w - 10));
+                        top = Math.Max(10, a.Bottom + 8);
+                    }
+                    else
+                    {
+                        left = Math.Max(10, _layer.ActualWidth - w - 14);
+                        top = 10;
+                    }
+
                     top = Math.Min(top, Math.Max(10, _layer.ActualHeight - h - 10));
 
                     _root.Margin = new Thickness(left, top, 0, 0);
@@ -857,20 +1034,84 @@ namespace LocalMediaBrowser
 
         private void InitializeSheets()
         {
-            _tabSearchSheet = new GlassSheet(_motion, ContentRoot, TabSearchRoot, BtnTabSearch, TabSearchContent,
+            _tabSearchSheet = new GlassSheet(_motion, ContentRoot, TabSearchRoot, TabSearchGlass, BtnTabSearch, TabSearchContent,
                 opening: CloseOtherSheets,
-                opened: () => Dispatcher.BeginInvoke(() => TxtSearchTabInput.Focus(), DispatcherPriority.Input));
+                opened: () => Dispatcher.BeginInvoke(() => TxtSearchTabInput.Focus(), DispatcherPriority.Input),
+                requestBackdrop: RequestSurfaceBackdropCapture);
 
-            _mediaSheet = new GlassSheet(_motion, ContentRoot, MediaRoot, DynamicIslandBorder, MediaContent,
-                opening: CloseOtherSheets, opened: () => { });
+            _mediaSheet = new GlassSheet(_motion, ContentRoot, MediaRoot, MediaGlass, DynamicIslandBorder, MediaContent,
+                opening: CloseOtherSheets,
+                opened: ApplyInspectorFilterToActiveTab,
+                requestBackdrop: RequestSurfaceBackdropCapture);
 
-            _menuSheet = new GlassSheet(_motion, ContentRoot, MainMenuRoot, BtnMainMenu, MainMenuContent,
-                opening: CloseOtherSheets, opened: () => { });
+            _shieldSheet = new GlassSheet(_motion, ContentRoot, ShieldMenuRoot, ShieldMenuGlass, BtnShieldToggle, ShieldMenuContent,
+                opening: CloseOtherSheets,
+                opened: RefreshShieldSettingsPanelUI,
+                requestBackdrop: RequestSurfaceBackdropCapture);
+
+            _siteMenuSheet = new GlassSheet(_motion, ContentRoot, SiteMenuRoot, SiteMenuGlass, BtnSiteMenu, SiteMenuContent,
+                opening: CloseOtherSheets,
+                opened: () => { },
+                requestBackdrop: RequestSurfaceBackdropCapture);
+
+            _bookmarkSheet = new GlassSheet(_motion, ContentRoot, BookmarkPopupRoot, BookmarkPopupGlass, BtnBookmark, BookmarkPopupContent,
+                opening: CloseOtherSheets,
+                opened: () => Dispatcher.BeginInvoke(() =>
+                {
+                    TxtBookmarkPopupName.Focus();
+                    TxtBookmarkPopupName.SelectAll();
+                }, DispatcherPriority.Input),
+                requestBackdrop: RequestSurfaceBackdropCapture);
+
+            _menuSheet = new GlassSheet(_motion, ContentRoot, MainMenuRoot, MainMenuGlass, BtnMainMenu, MainMenuContent,
+                opening: CloseOtherSheets,
+                opened: () => { },
+                requestBackdrop: RequestSurfaceBackdropCapture);
+        }
+
+        /// <summary>
+        /// Captures a downscaled one-shot preview from the currently visible WebView2 (or pure XAML New Tab page),
+        /// blurs and tones it off-thread, and maps it behind <paramref name="surface"/>.
+        /// Smoothly falls back to semi-transparent glass without throwing if capture times out or is unavailable.
+        /// </summary>
+        private void RequestSurfaceBackdropCapture(GlassSurface surface, Rect settledBoundsInContentRoot)
+        {
+            try
+            {
+                bool onPureXamlNtp = NewTabXamlRoot.Visibility == Visibility.Visible;
+                FrameworkElement? backdropEl = onPureXamlNtp
+                    ? NewTabXamlRoot
+                    : (ActiveHost?.View is { IsVisible: true } activeView ? activeView : null);
+
+                if (backdropEl == null || backdropEl.ActualWidth < 16 || backdropEl.ActualHeight < 16)
+                    return;
+
+                Rect boundsInBackdrop = settledBoundsInContentRoot;
+                try
+                {
+                    boundsInBackdrop = ContentRoot.TransformToVisual(backdropEl).TransformBounds(settledBoundsInContentRoot);
+                }
+                catch { }
+
+                CancellationToken ct = surface.BeginNewBackdropCaptureCycle();
+                _ = GlassBackdropCapturer.CaptureAndApplyAsync(
+                    surface,
+                    boundsInBackdrop,
+                    onPureXamlNtp ? null : ActiveCore,
+                    backdropEl,
+                    onPureXamlNtp,
+                    ThemeManager.CurrentTheme,
+                    ct);
+            }
+            catch
+            {
+                // Keep crisp semi-transparent fallback surface on any unexpected layout error
+            }
         }
 
         private void CloseOtherSheets(GlassSheet except)
         {
-            foreach (var sheet in new[] { _tabSearchSheet, _mediaSheet, _menuSheet })
+            foreach (var sheet in new[] { _tabSearchSheet, _mediaSheet, _shieldSheet, _siteMenuSheet, _bookmarkSheet, _menuSheet })
                 if (!ReferenceEquals(sheet, except)) sheet.Close();
         }
 
@@ -878,17 +1119,23 @@ namespace LocalMediaBrowser
         {
             CloseOtherSheets(null!);
             if (QualityDialogOverlay.Visibility == Visibility.Visible)
-                QualityDialogOverlay.Visibility = Visibility.Collapsed;
+                CloseQualitySelectionDialog();
+            if (BookmarkManagerOverlay.Visibility == Visibility.Visible)
+                CloseBookmarkManagerOverlay();
         }
 
-        private bool AnySheetVisible => _tabSearchSheet.IsVisible || _mediaSheet.IsVisible || _menuSheet.IsVisible || QualityDialogOverlay.Visibility == Visibility.Visible;
+        private bool AnySheetVisible =>
+            _tabSearchSheet.IsVisible || _mediaSheet.IsVisible || _shieldSheet.IsVisible ||
+            _siteMenuSheet.IsVisible || _bookmarkSheet.IsVisible || _menuSheet.IsVisible ||
+            QualityDialogOverlay.Visibility == Visibility.Visible ||
+            BookmarkManagerOverlay.Visibility == Visibility.Visible;
 
         /// <summary>Bấm ra ngoài tấm kính (kể cả lên trang web, vì web không còn là HWND riêng) thì đóng lại.</summary>
         private void Window_PreviewMouseDown(object sender, MouseButtonEventArgs e)
         {
             if (!AnySheetVisible) return;
 
-            foreach (var sheet in new[] { _tabSearchSheet, _mediaSheet, _menuSheet })
+            foreach (var sheet in new[] { _tabSearchSheet, _mediaSheet, _shieldSheet, _siteMenuSheet, _bookmarkSheet, _menuSheet })
             {
                 if (!sheet.IsVisible) continue;
                 if (IsInside(e.OriginalSource as DependencyObject, sheet.Root) ||
@@ -903,9 +1150,10 @@ namespace LocalMediaBrowser
             while (node != null)
             {
                 if (ReferenceEquals(node, container)) return true;
-                node = (node is Visual || node is System.Windows.Media.Media3D.Visual3D)
+                DependencyObject? visualParent = (node is Visual || node is System.Windows.Media.Media3D.Visual3D)
                     ? VisualTreeHelper.GetParent(node)
-                    : LogicalTreeHelper.GetParent(node);
+                    : null;
+                node = visualParent ?? LogicalTreeHelper.GetParent(node) ?? (node as FrameworkElement)?.TemplatedParent;
             }
             return false;
         }
@@ -920,12 +1168,17 @@ namespace LocalMediaBrowser
                 double c = Math.Max(0, w);
                 SidebarSlide.X = Math.Min(c - (SidebarFullWidth + 18), 14);
                 if (c > 0.5 && VerticalTabSidebar.Visibility != Visibility.Visible)
+                {
                     VerticalTabSidebar.Visibility = Visibility.Visible;
-                GlassManager.Instance.Poke();
+                    CaptureVerticalSidebarBackdrop();
+                }
             }, () =>
             {
                 if (!_isSidebarOpen && !_isDraggingSidebar && _sidebarWidth.Current < 1)
+                {
                     VerticalTabSidebar.Visibility = Visibility.Collapsed;
+                    VerticalTabSidebar.ReleaseCapturedBackdrop();
+                }
             }, precision: 0.15);
 
             _sidebarParallaxX = _motion.CreateSpring(-24, SpringParameters.Smooth, x => SidebarTranslate.X = x, precision: 0.05);
@@ -974,6 +1227,13 @@ namespace LocalMediaBrowser
             }, precision: 0.004);
         }
 
+        private void CaptureVerticalSidebarBackdrop()
+        {
+            double h = Math.Max(120, ContentRoot.ActualHeight - 20);
+            var settledRect = new Rect(10, 10, SidebarFullWidth, h);
+            RequestSurfaceBackdropCapture(VerticalTabSidebar, settledRect);
+        }
+
         private void SetVerticalSidebarOpen(bool open, double? flickVelocity = null)
         {
             _isSidebarOpen = open;
@@ -982,11 +1242,18 @@ namespace LocalMediaBrowser
             {
                 _hasInitialVPill = false;           // bố cục đã thay đổi: lần cập nhật tới sẽ "snap" đúng chỗ
                 HorizontalTabsScroll.Visibility = Visibility.Collapsed;
+                if (VerticalTabSidebar.Visibility != Visibility.Visible)
+                {
+                    VerticalTabSidebar.Visibility = Visibility.Visible;
+                    VerticalTabSidebar.UpdateLayout();
+                }
+                CaptureVerticalSidebarBackdrop();
             }
             else
             {
                 _hasInitialTabPill = false;
                 HorizontalTabsScroll.Visibility = Visibility.Visible;
+                VerticalTabSidebar.CancelPendingCapture();
             }
 
             _sidebarWidth.SetTarget(open ? SidebarFullWidth : 0, SpringParameters.Smooth, flickVelocity);
@@ -1058,6 +1325,8 @@ namespace LocalMediaBrowser
 
         private void TopGlassChrome_MouseMove(object sender, MouseEventArgs e)
         {
+            HandleTopBarDragTearOffMove(e);
+
             if (TopGlassChrome.ActualWidth <= 0 || TopGlassChrome.ActualHeight <= 0) return;
             Point pos = e.GetPosition(TopGlassChrome);
             _pointerX.SetTarget(pos.X / TopGlassChrome.ActualWidth, SpringParameters.Gentle);

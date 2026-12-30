@@ -1,0 +1,11 @@
+[Adblock Plus 2.0]
+! Title: Aurelius — EasyList Cookie Notices (Layer 5b: Cookie Annoyances — Independently Toggleable)
+! Description: Hides intrusive cookie consent banners and GDPR/CCPA overlays where safe
+
+###onetrust-consent-sdk, #onetrust-banner-sdk, .onetrust-pc-dark-filter
+###CybotCookiebotDialog, #CybotCookiebotDialogBodyUnderlay
+##.cc-window.cc-banner, .cc-window.cc-floating, #cookie-law-info-bar
+##.cookie-consent-banner, #cookie-consent-banner, #cookieConsent, .cookie-notice-container
+##.qc-cmp2-container, #didomi-host, .fc-consent-root
+||consent.cookiebot.com^$script,third-party
+||cdn.cookielaw.org/scripttemplates/otSDKStub.js$script,third-party

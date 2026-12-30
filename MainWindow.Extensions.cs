@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
@@ -10,7 +11,10 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using LocalMediaBrowser.Core.Adblock;
+using LocalMediaBrowser.Core.Configuration;
 using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.Wpf;
 using Microsoft.Win32;
 
 namespace LocalMediaBrowser
@@ -19,69 +23,161 @@ namespace LocalMediaBrowser
     {
         // ════════════════════════ EXTENSION MANAGER ════════════════════════
 
-        private static string ExtensionsRoot => Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BN_Browse", "Extensions");
+        private static string ExtensionsRoot => AureliusPaths.ExtensionsDir;
+
+        private static string BundledExtensionsDir => Path.Combine(
+            AppDomain.CurrentDomain.BaseDirectory, "Tools", "Extensions");
 
         private static string ExtensionRegistryPath => Path.Combine(ExtensionsRoot, "registry.json");
+
+        private static readonly HashSet<string> s_autoLoadedExtensionProfiles = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Tự động quét và nạp các tiện ích mở rộng Manifest V3 dạng giải nén nằm trong thư mục Tools/Extensions/
+        /// (ví dụ: uBlock Origin Lite) vào Profile của WebView2 thông qua Profile.AddBrowserExtensionAsync().
+        /// Chỉ chạy 1 lần cho mỗi Profile trong suốt vòng đời phiên làm việc.
+        /// </summary>
+        private async Task AutoLoadBundledExtensionsAsync(CoreWebView2 core)
+        {
+            if (!s_sharedExtensionsAvailable) return;
+
+            string profileKey = GetProfileFilterKey(core);
+            lock (s_autoLoadedExtensionProfiles)
+            {
+                if (!s_autoLoadedExtensionProfiles.Add(profileKey)) return;
+            }
+
+            try
+            {
+                if (!Directory.Exists(BundledExtensionsDir)) return;
+
+                var manifestFiles = Directory.EnumerateFiles(BundledExtensionsDir, "manifest.json", SearchOption.AllDirectories)
+                    .Where(p => !p.Contains(Path.DirectorySeparatorChar + "node_modules" + Path.DirectorySeparatorChar))
+                    .ToList();
+
+                if (manifestFiles.Count == 0) return;
+
+                var profile = core.Profile;
+                var installed = await profile.GetBrowserExtensionsAsync();
+                var reg = LoadExtensionRegistry();
+                var registeredDirs = new HashSet<string>(reg.Values, StringComparer.OrdinalIgnoreCase);
+                bool registryChanged = false;
+
+                foreach (var manifestPath in manifestFiles)
+                {
+                    string? extDir = Path.GetDirectoryName(manifestPath);
+                    if (string.IsNullOrEmpty(extDir)) continue;
+
+                    // Nếu thư mục này đã từng được đăng ký và vẫn còn trong danh sách tiện ích đã cài của Profile -> bỏ qua
+                    bool alreadyLoaded = registeredDirs.Contains(extDir) &&
+                                         installed.Any(i => reg.TryGetValue(i.Id, out var d) &&
+                                                            string.Equals(d, extDir, StringComparison.OrdinalIgnoreCase));
+                    if (alreadyLoaded) continue;
+
+                    try
+                    {
+                        var added = await profile.AddBrowserExtensionAsync(extDir);
+                        reg[added.Id] = extDir;
+                        registryChanged = true;
+                    }
+                    catch { }
+                }
+
+                if (registryChanged)
+                    SaveExtensionRegistry(reg);
+
+                var finalInstalled = await profile.GetBrowserExtensionsAsync();
+                FilterManager.Instance.NotifyInstalledProfileExtensions(
+                    finalInstalled.Select(i => (i.Name, i.IsEnabled)));
+            }
+            catch { }
+        }
 
         private async void BtnExtensions_Click(object sender, RoutedEventArgs e)
         {
             _menuSheet.Close();
 
-            if (ProfileCore == null)
+            var env = await GetOrCreateSharedEnvironmentAsync();
+            if (env == null)
             {
                 MessageBox.Show("Trình duyệt chưa khởi tạo xong, hãy thử lại sau vài giây.",
                     "Tiện ích mở rộng", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
 
-            if (!_extensionsAvailable)
+            if (!s_sharedExtensionsAvailable)
             {
                 MessageBox.Show("WebView2 Runtime trên máy này chưa hỗ trợ tiện ích mở rộng.\nHãy cập nhật Microsoft Edge WebView2 Runtime rồi mở lại ứng dụng.",
                     "Tiện ích mở rộng", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
+            // Nếu toàn bộ các tab hiện tại đều là Thẻ Mới thuần XAML (chưa có WebView2 nào sống),
+            // tạo một WebView2 tạm ẩn trên cùng CoreWebView2Environment để quản lý Profile rồi Dispose ngay khi đóng hộp thoại.
+            WebView2CompositionControl? tempProfileView = null;
             try
             {
-                await ShowExtensionManagerAsync();
+                CoreWebView2? core = ProfileCore;
+                if (core == null)
+                {
+                    tempProfileView = new WebView2CompositionControl { Visibility = Visibility.Collapsed, Width = 1, Height = 1 };
+                    WebViewsHost.Children.Add(tempProfileView);
+                    await EnsureWebViewWithWindowProfileAsync(tempProfileView, env);
+                    core = tempProfileView.CoreWebView2;
+                }
+
+                if (core == null) return;
+                await AutoLoadBundledExtensionsAsync(core);
+                await ShowExtensionManagerAsync(core.Profile, tempProfileView);
             }
             catch (Exception ex)
             {
+                if (tempProfileView != null)
+                {
+                    WebViewsHost.Children.Remove(tempProfileView);
+                    try { tempProfileView.Dispose(); } catch { }
+                }
                 MessageBox.Show($"Không mở được trình quản lý tiện ích: {ex.Message}",
                     "Tiện ích mở rộng", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
 
-        private async Task ShowExtensionManagerAsync()
+        private async Task ShowExtensionManagerAsync(CoreWebView2Profile profile, WebView2CompositionControl? tempViewToDispose = null)
         {
-            var profile = ProfileCore!.Profile;
-            var fg = Brushes.White;
-
             var win = new Window
             {
                 Title = "Tiện ích mở rộng",
                 Width = 620,
                 Height = 480,
                 Owner = this,
-                WindowStartupLocation = WindowStartupLocation.CenterOwner,
-                Background = (Brush)new BrushConverter().ConvertFromString("#0F172A")!,
-                Foreground = fg
+                WindowStartupLocation = WindowStartupLocation.CenterOwner
             };
+            win.SetResourceReference(Control.BackgroundProperty, "WindowBaseBackgroundBrush");
+            win.SetResourceReference(Control.ForegroundProperty, "GlassFg");
+
+            if (tempViewToDispose != null)
+            {
+                win.Closed += (_, _) =>
+                {
+                    WebViewsHost.Children.Remove(tempViewToDispose);
+                    try { tempViewToDispose.Dispose(); } catch { }
+                };
+            }
 
             var list = new ListBox
             {
                 Margin = new Thickness(12),
-                Background = Brushes.Transparent,
-                Foreground = fg,
-                BorderBrush = Brushes.DimGray
+                Background = Brushes.Transparent
             };
+            list.SetResourceReference(Control.ForegroundProperty, "GlassFg");
+            list.SetResourceReference(Control.BorderBrushProperty, "GlassEdge");
+
             var status = new TextBlock
             {
                 Margin = new Thickness(14, 0, 14, 8),
-                Foreground = Brushes.LightGray,
                 TextWrapping = TextWrapping.Wrap
             };
+            status.SetResourceReference(TextBlock.ForegroundProperty, "GlassFgMuted");
             var buttons = new WrapPanel { Margin = new Thickness(12, 0, 12, 12) };
 
             var grid = new Grid();
@@ -102,6 +198,11 @@ namespace LocalMediaBrowser
             async Task RefreshAsync()
             {
                 var items = await profile.GetBrowserExtensionsAsync();
+                FilterManager.Instance.NotifyInstalledProfileExtensions(
+                    items.Select(i => (i.Name, i.IsEnabled)));
+                RefreshShieldSettingsPanelUI();
+                _ = ApplyCosmeticShieldAsync();
+
                 list.Items.Clear();
                 foreach (var ext in items)
                 {
@@ -120,7 +221,7 @@ namespace LocalMediaBrowser
                 try
                 {
                     status.Text = "Đang cài đặt...";
-                    var ext = await InstallExtensionAsync(path);
+                    var ext = await InstallExtensionAsync(profile, path);
                     await RefreshAsync();
                     status.Text = $"✔ Đã cài: {ext.Name}. Hãy tải lại trang (F5) để tiện ích có hiệu lực.";
                     ShowIslandToast($"Đã cài: {ext.Name}");
@@ -208,7 +309,7 @@ namespace LocalMediaBrowser
             win.Show();
         }
 
-        private async Task<CoreWebView2BrowserExtension> InstallExtensionAsync(string sourcePath)
+        private async Task<CoreWebView2BrowserExtension> InstallExtensionAsync(CoreWebView2Profile profile, string sourcePath)
         {
             Directory.CreateDirectory(ExtensionsRoot);
             string workDir = Path.Combine(ExtensionsRoot, Guid.NewGuid().ToString("N"));
@@ -227,7 +328,7 @@ namespace LocalMediaBrowser
                     throw new FileNotFoundException("Không tìm thấy manifest.json trong thư mục/tệp đã chọn.");
 
                 string manifestDir = Path.GetDirectoryName(manifestPath)!;
-                var ext = await ProfileCore!.Profile.AddBrowserExtensionAsync(manifestDir);
+                var ext = await profile.AddBrowserExtensionAsync(manifestDir);
 
                 var map = LoadExtensionRegistry();
                 map[ext.Id] = manifestDir;
